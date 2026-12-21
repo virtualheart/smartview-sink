@@ -761,6 +761,19 @@ fn sniff_program_pids(port: u16, stop: &AtomicBool) -> (Option<u16>, Option<u16>
     (video, audio)
 }
 
+fn player_helper_path() -> Option<std::path::PathBuf> {
+    if let Some(path) = env::var_os("SMARTVIEW_PLAYER_HELPER") {
+        let path = std::path::PathBuf::from(path);
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    let exe = env::current_exe().ok()?;
+    let repo = exe.parent()?.parent()?.parent()?;
+    let helper = repo.join("scripts").join("gst-smart-player.py");
+    helper.is_file().then_some(helper)
+}
+
 fn build_player_command(
     port: u16,
     video_pid: Option<u16>,
@@ -768,21 +781,6 @@ fn build_player_command(
     tuning: Tuning,
 ) -> Command {
     let caps = "application/x-rtp,media=(string)video,clock-rate=(int)90000,encoding-name=(string)MP2T,payload=(int)33";
-    let mut cmd = Command::new("gst-launch-1.0");
-    for arg in ["-q", "udpsrc"] {
-        cmd.arg(arg);
-    }
-    cmd.arg(format!("port={port}"))
-        .arg("buffer-size=4194304")
-        .arg(format!("caps={caps}"))
-        .arg("!")
-        .arg("rtpjitterbuffer")
-        .arg(format!("latency={}", tuning.latency_ms))
-        .arg("drop-on-latency=true")
-        .arg("!")
-        .arg("rtpmp2tdepay")
-        .arg("!");
-
     let sync = if tuning.sync { "sync=true" } else { "sync=false" };
     // Keep only a short amount of data in each queue and drop the oldest data
     // when playback falls behind, so lag cannot build up after a stall.
@@ -798,19 +796,51 @@ fn build_player_command(
     // tsdemux buffers 700 ms unless told otherwise.  Scale its latency with
     // the jitter buffer instead of adding a fixed 100 ms on top.
     let ts_latency = (tuning.latency_ms / 2).clamp(10, 200);
+    let helper = player_helper_path();
+    // glimagesink scales properly whenever the window is resized (xvimagesink
+    // under Xfce can leave a tiny video after a resize).  The helper script
+    // also crops black pillarbox/letterbox borders added by some phones and
+    // fits the window to the phone orientation, so the picture fills the
+    // window in both portrait and landscape.
+    let video_elements = if helper.is_some() {
+        format!(
+            "avdec_h264 ! {raw_queue} ! videoconvert ! video/x-raw,format=I420 \
+             ! videocrop name=smartcrop left=0 right=0 top=0 bottom=0 \
+             ! {raw_queue} ! glimagesink name=smartsink force-aspect-ratio=true {sync}"
+        )
+    } else {
+        format!("avdec_h264 ! {raw_queue} ! videoconvert ! autovideosink {sync}")
+    };
     let chain = match (video_pid, audio_pid) {
         (Some(v), Some(a)) => format!(
             "tsdemux name=demux latency={ts_latency} \
-             demux.video_0_{v:04x} ! {enc_queue} ! h264parse ! avdec_h264 ! {raw_queue} ! videoconvert ! autovideosink {sync} \
+             demux.video_0_{v:04x} ! {enc_queue} ! h264parse ! {video_elements} \
              demux.audio_0_{a:04x} ! {enc_queue} ! aacparse ! avdec_aac ! audioconvert ! audioresample ! {raw_queue} ! autoaudiosink {sync}"
         ),
-        _ => format!(
-            "tsdemux latency={ts_latency} ! h264parse ! avdec_h264 ! {raw_queue} ! videoconvert ! autovideosink {sync}"
-        ),
+        _ => format!("tsdemux latency={ts_latency} ! h264parse ! {video_elements}"),
     };
-    for arg in chain.split_whitespace() {
+    let pipeline = format!(
+        "udpsrc port={port} buffer-size=4194304 caps={caps} ! rtpjitterbuffer latency={} drop-on-latency=true ! rtpmp2tdepay ! {chain}",
+        tuning.latency_ms
+    );
+
+    if let Some(helper) = helper {
+        let mut cmd = Command::new("python3");
+        cmd.arg(helper).arg(pipeline);
+        return configure_player_env(cmd);
+    }
+
+    // Fallback when the helper script/python-gi is unavailable: run the
+    // pipeline directly with gst-launch-1.0.
+    let mut cmd = Command::new("gst-launch-1.0");
+    cmd.arg("-q");
+    for arg in pipeline.split_whitespace() {
         cmd.arg(arg);
     }
+    configure_player_env(cmd)
+}
+
+fn configure_player_env(mut cmd: Command) -> Command {
     // When the sink runs under sudo, make sure GStreamer can open the
     // desktop user's X display so the video window appears automatically.
     let display = env::var("SMARTVIEW_DISPLAY").ok().filter(|v| !v.is_empty());
@@ -928,7 +958,7 @@ impl Player {
                 .map(|a| a.to_string_lossy().into_owned())
                 .collect::<Vec<_>>()
                 .join(" ");
-            logln!("[gst] running: gst-launch-1.0 {cmdline}");
+            logln!("[gst] running: {cmdline}");
             let mut child = match cmd
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
@@ -937,7 +967,7 @@ impl Player {
             {
                 Ok(child) => child,
                 Err(e) => {
-                    elogln!("[gst] failed to run gst-launch-1.0: {e}");
+                    elogln!("[gst] failed to start player: {e}");
                     return;
                 }
             };
