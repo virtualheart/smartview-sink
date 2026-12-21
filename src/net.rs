@@ -7,6 +7,7 @@
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Read};
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -16,6 +17,78 @@ extern "C" {
 }
 
 const SIGTERM: i32 = 15;
+const PR_SET_PDEATHSIG: i32 = 1;
+const UDP_RMEM: u64 = 4 * 1024 * 1024;
+const RMEM_PATH: &str = "/proc/sys/net/core/rmem_max";
+
+/// Have the kernel stop a helper process if we die without cleaning up.
+pub fn die_with_parent(cmd: &mut Command) {
+    extern "C" {
+        fn prctl(option: i32, arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> i32;
+    }
+    unsafe {
+        cmd.pre_exec(|| {
+            prctl(PR_SET_PDEATHSIG, SIGTERM as u64, 0, 0, 0);
+            Ok(())
+        });
+    }
+}
+
+/// dnsmasq drops privileges (which clears the death signal), so stop any
+/// instance left behind by an earlier run.
+pub fn kill_stale_dnsmasq() {
+    let Ok(entries) = fs::read_dir("/proc") else { return };
+    for entry in entries.flatten() {
+        let Ok(pid) = entry.file_name().to_string_lossy().parse::<i32>() else { continue };
+        let Ok(raw) = fs::read(entry.path().join("cmdline")) else { continue };
+        let line = String::from_utf8_lossy(&raw).replace('\0', " ");
+        if line.starts_with("dnsmasq ")
+            && line.contains("--interface=p2p-")
+            && line.contains("smartview-dnsmasq-")
+        {
+            logln!("[net] stopping leftover DHCP server (pid {pid})");
+            unsafe {
+                kill(pid, SIGTERM);
+            }
+        }
+    }
+}
+
+/// Turn Wi-Fi power saving off (it causes latency spikes).  Returns true if it
+/// was on, so the caller can restore it.
+pub fn disable_power_save(ifname: &str) -> bool {
+    let Ok(out) = Command::new("iw").args(["dev", ifname, "get", "power_save"]).output() else {
+        logln!("[net] 'iw' not available; leaving power saving unchanged");
+        return false;
+    };
+    let was_on = String::from_utf8_lossy(&out.stdout).contains("Power save: on");
+    if was_on {
+        set_power_save(ifname, "off");
+    }
+    was_on
+}
+
+pub fn set_power_save(ifname: &str, mode: &str) {
+    match Command::new("iw").args(["dev", ifname, "set", "power_save", mode]).status() {
+        Ok(s) if s.success() => logln!("[net] {ifname}: power_save {mode}"),
+        _ => logln!("[net] {ifname}: could not set power_save {mode}"),
+    }
+}
+
+/// Enlarge the UDP receive limit so packet bursts are not dropped.  Returns
+/// the previous value if it was changed.
+pub fn raise_rmem_max() -> Option<String> {
+    let old = fs::read_to_string(RMEM_PATH).ok()?.trim().to_string();
+    if old.parse::<u64>().ok()? >= UDP_RMEM {
+        return None;
+    }
+    fs::write(RMEM_PATH, UDP_RMEM.to_string()).ok()?;
+    Some(old)
+}
+
+pub fn restore_rmem_max(old: &str) {
+    let _ = fs::write(RMEM_PATH, old);
+}
 
 pub enum GroupNet {
     /// PC is group owner: interface has the gateway IP and we serve DHCP.
@@ -194,7 +267,9 @@ fn run_ip(args: &[&str]) -> Result<String, String> {
 }
 
 fn spawn_logged(program: &str, args: &[String], tag: &'static str) -> Result<Child, String> {
-    let mut child = Command::new(program)
+    let mut command = Command::new(program);
+    die_with_parent(&mut command);
+    let mut child = command
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())

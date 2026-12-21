@@ -46,14 +46,21 @@ pub fn write_debug(args: std::fmt::Arguments<'_>) {
 
 macro_rules! logln {
     ($($arg:tt)*) => {{
-        std::println!($($arg)*);
+        // Never panic if the terminal is gone: cleanup must still run.
+        {
+            use std::io::Write as _;
+            let _ = writeln!(std::io::stdout(), $($arg)*);
+        }
         $crate::write_debug(format_args!($($arg)*));
     }};
 }
 
 macro_rules! elogln {
     ($($arg:tt)*) => {{
-        std::eprintln!($($arg)*);
+        {
+            use std::io::Write as _;
+            let _ = writeln!(std::io::stderr(), $($arg)*);
+        }
         $crate::write_debug(format_args!($($arg)*));
     }};
 }
@@ -69,7 +76,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use net::GroupNet;
-use rtsp::RtspSink;
+use rtsp::{Quality, RtspSink, Tuning};
 use wpa::{arg_value, parse_event, split_args, WpaCtrl};
 
 const WFD_SUBELEM: &str = "000600111c4400c8";
@@ -77,7 +84,9 @@ const DEVICE_TYPE: &str = "7-0050F204-1";
 
 static STOP: AtomicBool = AtomicBool::new(false);
 
+const SIGHUP: i32 = 1;
 const SIGINT: i32 = 2;
+const SIGQUIT: i32 = 3;
 const SIGTERM: i32 = 15;
 
 extern "C" {
@@ -113,6 +122,8 @@ struct Config {
     subnet: String,
     no_dhcp: bool,
     debug: Option<PathBuf>,
+    channel: Option<u32>,
+    tuning: Tuning,
 }
 
 impl Default for Config {
@@ -124,6 +135,12 @@ impl Default for Config {
             subnet: "192.168.173".to_string(),
             no_dhcp: false,
             debug: None,
+            channel: None,
+            tuning: Tuning {
+                latency_ms: 50,
+                sync: false,
+                quality: Quality::P720,
+            },
         }
     }
 }
@@ -144,15 +161,16 @@ OPTIONS:
     --subnet <a.b.c>     /24 subnet for GO mode (default: 192.168.173)
     --no-dhcp            Only form the Wi-Fi Direct group (no IP/DHCP setup)
     --debug <file>       Write detailed logs (and a .pcap packet capture) to <file>
+    --quality <q>        720p | 1080p | max (default: 720p)
+    --latency <ms>       Jitter buffer, 20-2000 (default: 50)
+    --sync               Sync video/audio to the pipeline clock (adds latency)
+    --no-sync            Show frames on arrival, without audio/video sync (default)
+    --channel <n>        2.4 GHz channel 1-13 (default: follow wlan0, else 6)
     -h, --help           Show this help
 
 NOTES:
     Run as root (sudo) for the IP address and DHCP setup.  Without root the
     program still forms the P2P group but skips IP/DHCP.
-
-    Milestone 1 does not implement RTSP or video/audio playback yet.  It gets
-    the phone and PC onto a Wi-Fi Direct link so the media plane can be added
-    next.
 "
 }
 
@@ -201,6 +219,31 @@ fn parse_config() -> Result<Option<Config>, String> {
                 cfg.subnet = value;
             }
             "--no-dhcp" => cfg.no_dhcp = true,
+            "--sync" => cfg.tuning.sync = true,
+            "--no-sync" => cfg.tuning.sync = false,
+            "--quality" => {
+                cfg.tuning.quality = match args.next().as_deref() {
+                    Some("720p") => Quality::P720,
+                    Some("1080p") => Quality::P1080,
+                    Some("max") => Quality::Max,
+                    _ => return Err("--quality must be 720p, 1080p or max".to_string()),
+                };
+            }
+            "--latency" => {
+                cfg.tuning.latency_ms = args
+                    .next()
+                    .and_then(|v| v.parse().ok())
+                    .filter(|v| (20..=2000).contains(v))
+                    .ok_or("--latency must be 20-2000")?;
+            }
+            "--channel" => {
+                let value = args
+                    .next()
+                    .and_then(|v| v.parse().ok())
+                    .filter(|v| (1..=13).contains(v))
+                    .ok_or("--channel must be 1-13")?;
+                cfg.channel = Some(value);
+            }
             "--debug" => {
                 let value = args.next().ok_or("--debug requires a file name")?;
                 cfg.debug = Some(PathBuf::from(value));
@@ -373,9 +416,7 @@ fn dump_wpa_state(cmd: &WpaCtrl, tag: &str) {
     }
 }
 
-fn dump_wlan_station(tag: &str) {
-    let p2p = "p2p-dev-wlan0";
-    let wlan = "wlan0";
+fn dump_wlan_station(wlan: &str, tag: &str) {
     if let Ok(c) = WpaCtrl::open(wlan) {
         if let Ok(status) = c.command("STATUS") {
             let summary: Vec<&str> = status
@@ -391,7 +432,6 @@ fn dump_wlan_station(tag: &str) {
             logln!("[wpa] station[{tag}] {wlan}: {}", summary.join(" | "));
         }
     }
-    let _ = p2p;
 }
 
 fn radio_work_show(cmd_p2p: &WpaCtrl, p2p_iface: &str, tag: &str) -> bool {
@@ -440,8 +480,22 @@ fn radio_work_show(cmd_p2p: &WpaCtrl, p2p_iface: &str, tag: &str) -> bool {
     stuck
 }
 
-fn wlan_station_freq() -> Option<u32> {
-    let wlan_if = "wlan0";
+fn station_iface(p2p_iface: &str) -> &str {
+    p2p_iface.strip_prefix("p2p-dev-").unwrap_or(p2p_iface)
+}
+
+/// (listen channel, group channel).  Sharing the channel of the normal Wi-Fi
+/// connection avoids the single radio hopping between two channels.
+fn pick_channels(requested: Option<u32>, station_freq: Option<u32>) -> (u32, u32) {
+    let station = station_freq
+        .filter(|f| (2412..=2472).contains(f))
+        .map(|f| (f - 2407) / 5);
+    let oper = requested.or(station).unwrap_or(6);
+    let listen = if matches!(oper, 1 | 6 | 11) { oper } else { 6 };
+    (listen, oper)
+}
+
+fn wlan_station_freq(wlan_if: &str) -> Option<u32> {
     let c = WpaCtrl::open(wlan_if).ok()?;
     let status = c.command("STATUS").ok()?;
     for line in status.lines() {
@@ -452,7 +506,7 @@ fn wlan_station_freq() -> Option<u32> {
     None
 }
 
-fn configure_sink(cmd: &WpaCtrl, cfg: &Config) -> Result<(), String> {
+fn configure_sink(cmd: &WpaCtrl, cfg: &Config, listen: u32, oper: u32) -> Result<(), String> {
     // Start from a clean P2P state on the existing interface.  This does not
     // touch the normal station connection on wlan0.
     for c in ["P2P_CANCEL", "P2P_STOP_FIND", "P2P_FLUSH"] {
@@ -487,16 +541,11 @@ fn configure_sink(cmd: &WpaCtrl, cfg: &Config) -> Result<(), String> {
 
     // The QCA9377's regulatory rules mark all 5 GHz channels passive-scan
     // only, so wpa_supplicant rejects a P2P GO / GO negotiation on 5 GHz
-    // (FAIL-CHANNEL-UNSUPPORTED).  Keep Wi-Fi Direct on 2.4 GHz channel 6
-    // (2437 MHz): it is the channel the Galaxy listens on and the one that
-    // made connection and streaming reliable.
+    // (FAIL-CHANNEL-UNSUPPORTED).  Stay on 2.4 GHz; see pick_channels().
     must_ok(cmd, "SET p2p_oper_reg_class 81")?;
-    must_ok(cmd, "SET p2p_oper_channel 6")?;
-    // Listen on the same social channel the Galaxy listens on (2437, ch 6)
-    // and that the group is forced to below, so probe requests/responses and
-    // GO negotiation all happen without the phone hopping channels.
+    must_ok(cmd, &format!("SET p2p_oper_channel {oper}"))?;
     must_ok(cmd, "SET p2p_listen_reg_class 81")?;
-    must_ok(cmd, "SET p2p_listen_channel 6")?;
+    must_ok(cmd, &format!("SET p2p_listen_channel {listen}"))?;
 
     // WFD Device Information subelement:
     //   0006             subelement id 0, length 6
@@ -759,7 +808,12 @@ struct App {
     seen_peers: HashMap<String, Instant>,
     nudge_target: Option<(String, Instant)>,
     last_nudge: Option<Instant>,
-    go_freq: u16,
+    go_freq: u32,
+    probe_soon: bool,
+    nudges_left: u8,
+    relisten_at: Option<Instant>,
+    wlan_power_save: bool,
+    old_rmem: Option<String>,
     quit: bool,
 }
 
@@ -772,10 +826,13 @@ impl App {
         // on their own channel -- we have to probe them to be seen again.
         // `P2P_LISTEN 0` stays in Listen state (wpa_supplicant maps 0 to one
         // hour).  Fall back to P2P_FIND only if the supplicant refuses.
+        if announce {
+            self.probe_soon = true;
+        }
         let mut result = self.cmd.command("P2P_LISTEN 0");
         let mut mode = "P2P_LISTEN";
         if !matches!(&result, Ok(reply) if reply_ok(reply)) {
-            result = self.cmd.command("P2P_FIND 0");
+            result = self.cmd.command("P2P_FIND 0 type=social");
             mode = "P2P_FIND";
         }
         self.last_find = Some(Instant::now());
@@ -808,7 +865,10 @@ impl App {
         // channel) for a few seconds.  A phone sitting in Listen state or
         // trying to rejoin a remembered group will answer and see our WFD
         // sink in Smart View, even if it never sends Probe Requests itself.
-        match self.cmd.command("P2P_FIND 6") {
+        // Social channels only: a full scan takes seconds, during which we
+        // cannot be discovered and the normal Wi-Fi connection stalls.
+        self.probe_soon = false;
+        match self.cmd.command("P2P_FIND 3 type=social") {
             Ok(reply) if reply_ok(&reply) => {
                 logln!("[p2p] active discovery scan (P2P_FIND) to probe phones that are only listening...");
                 self.active_scan = true;
@@ -918,6 +978,9 @@ impl App {
         // answers our probes but does not report us to Android's Smart View UI
         // for probe-request-only frames; a PD Request makes it call
         // p2p_add_device() -> P2P-DEVICE-FOUND, so the phone lists us again.
+        if self.nudge_target.as_ref().map_or(true, |(m, _)| m != mac) {
+            self.nudges_left = 3;
+        }
         self.nudge_target = Some((mac.to_string(), now));
         if let Some(previous) = self.seen_peers.get(mac) {
             if now.duration_since(*previous) < Duration::from_secs(20) {
@@ -1053,7 +1116,7 @@ impl App {
         }
 
         self.last_go_neg = Some((mac.to_string(), now));
-        // Force channel 6 (2437 MHz): an auto-selected social channel (1/6/11)
+        // Force our chosen channel: an auto-selected social channel (1/6/11)
         // lands on a channel the phone's Wi-Fi radio is not on, and the phone
         // then only visits the group channel sporadically (ARP/TCP timeouts).
         match self
@@ -1154,6 +1217,10 @@ impl App {
         self.find_started = None;
         self.nudge_target = None;
 
+        if unsafe { geteuid() } == 0 {
+            net::disable_power_save(&ifname);
+        }
+
         if self.cfg.no_dhcp {
             logln!("[net] IP/DHCP setup skipped (--no-dhcp)");
         } else {
@@ -1226,12 +1293,13 @@ impl App {
             let iface = self.cfg.iface.clone();
             logln!("[wpa] no WFD peer seen yet; inspecting radio work on {iface}");
             let _ = radio_work_show(&self.cmd, &iface, "idle");
-            dump_wlan_station("idle");
-            if let Some(freq) = wlan_station_freq() {
-                if freq > 0 && freq < 2500 && !self.radio_recovery_tried {
+            let wlan = station_iface(&iface);
+            dump_wlan_station(wlan, "idle");
+            if let Some(freq) = wlan_station_freq(wlan) {
+                if freq < 2500 && freq != self.go_freq && !self.radio_recovery_tried {
                     self.radio_recovery_tried = true;
                     elogln!(
-                        "[warn] wlan0 is associated on 2.4 GHz ({freq} MHz). P2P discovery only works reliably while wlan0 is on 5 GHz; run scripts/use-5ghz.sh (or reconnect wlan0 to the 5 GHz BSSID of the same SSID) if the phone cannot see the sink."
+                        "[warn] {wlan} is on {freq} MHz but Wi-Fi Direct is on {} MHz; restart without --channel if the phone cannot see the sink.", self.go_freq
                     );
                 }
             }
@@ -1262,7 +1330,7 @@ impl App {
         if self.phase == Phase::Active && self.rtsp.is_none() && self.net.is_some() {
             if let Some(ifname) = self.group_if.clone() {
                 if let Some(peer_ip) = net::peer_ip(&ifname) {
-                    match RtspSink::start(&peer_ip, 7236) {
+                    match RtspSink::start(&peer_ip, 7236, self.cfg.tuning) {
                         Ok(rtsp) => {
                             logln!("[rtsp] phone address on {ifname}: {peer_ip}");
                             self.rtsp = Some(rtsp);
@@ -1297,6 +1365,15 @@ impl App {
         }
 
         if self.phase == Phase::Idle && self.group_if.is_none() {
+            // Forget a phone that has not been seen for a while.
+            if self.nudge_target.as_ref().is_some_and(|(_, t)| now.duration_since(*t) > Duration::from_secs(30)) {
+                self.nudge_target = None;
+            }
+            // A provision discovery takes the radio off the listen channel.
+            if self.relisten_at.is_some_and(|t| now >= t) {
+                self.relisten_at = None;
+                self.start_find(false);
+            }
             if let Some((mac, t)) = self.nudge_target.clone() {
                 let due = now.duration_since(t) >= Duration::from_secs(2);
                 let allowed = self
@@ -1304,6 +1381,11 @@ impl App {
                     .map_or(true, |n| now.duration_since(n) >= Duration::from_secs(9));
                 if due && allowed {
                     self.last_nudge = Some(now);
+                    self.relisten_at = Some(now + Duration::from_millis(1500));
+                    self.nudges_left = self.nudges_left.saturating_sub(1);
+                    if self.nudges_left == 0 {
+                        self.nudge_target = None;
+                    }
                     let c = format!("P2P_PROV_DISC {mac} pbc");
                     match self.cmd.command(&c) {
                         Ok(v) if reply_ok(&v) => logln!(
@@ -1316,7 +1398,11 @@ impl App {
             }
             match self.last_find {
                 None => self.start_find(true),
-                Some(t) if !self.active_scan && now.duration_since(t) >= Duration::from_secs(8) => {
+                Some(t) if !self.active_scan
+                    && self.relisten_at.is_none()
+                    && now.duration_since(t)
+                        >= Duration::from_secs(if self.probe_soon { 2 } else { 10 }) =>
+                {
                     // Alternate short active scans with long Listen windows so
                     // discovery works in both directions: phones that probe
                     // are heard while we Listen, and phones that stopped
@@ -1326,7 +1412,7 @@ impl App {
                 Some(_) if self.active_scan
                     && self
                         .find_started
-                        .map_or(true, |t| now.duration_since(t) >= Duration::from_secs(8)) =>
+                        .map_or(true, |t| now.duration_since(t) >= Duration::from_secs(5)) =>
                 {
                     // Safety net if P2P-FIND-STOPPED never arrived.
                     self.active_scan = false;
@@ -1387,6 +1473,12 @@ impl App {
         dump_wpa_state(&self.cmd, "before-restore");
         restore_settings(&self.cmd, &self.prev);
         dump_wpa_state(&self.cmd, "after-restore");
+        if self.wlan_power_save {
+            net::set_power_save(station_iface(&self.cfg.iface), "on");
+        }
+        if let Some(old) = &self.old_rmem {
+            net::restore_rmem_max(old);
+        }
         self.mon.detach();
         if let Some(path) = &self.cfg.debug {
             let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644));
@@ -1422,7 +1514,23 @@ fn run(cfg: Config) -> Result<(), String> {
     }
 
     let prev = capture_prev(&cmd);
-    if let Err(e) = configure_sink(&cmd, &cfg) {
+    // Remove anything an earlier run left behind.
+    let wlan = station_iface(&cfg.iface).to_string();
+    if is_root {
+        net::kill_stale_dnsmasq();
+    }
+    let group_prefix = format!("p2p-{wlan}-");
+    if let Ok(entries) = std::fs::read_dir("/sys/class/net") {
+        for name in entries.flatten().map(|e| e.file_name().to_string_lossy().into_owned()) {
+            if name.starts_with(&group_prefix) {
+                logln!("[p2p] removing leftover group {name}");
+                let _ = cmd.command(&format!("P2P_GROUP_REMOVE {name}"));
+            }
+        }
+    }
+
+    let (listen, oper) = pick_channels(cfg.channel, wlan_station_freq(&wlan));
+    if let Err(e) = configure_sink(&cmd, &cfg, listen, oper) {
         restore_settings(&cmd, &prev);
         return Err(format!("failed to configure sink: {e}"));
     }
@@ -1434,6 +1542,9 @@ fn run(cfg: Config) -> Result<(), String> {
     if debug_enabled() {
         logln!("[wpa] previous settings: {:?}", prev);
     }
+
+    let wlan_power_save = is_root && net::disable_power_save(&wlan);
+    let old_rmem = if is_root { net::raise_rmem_max() } else { None };
 
     logln!(
         "[smartview] sink '{}' ready on {} (role: {}; DHCP: {})",
@@ -1469,11 +1580,16 @@ fn run(cfg: Config) -> Result<(), String> {
         seen_peers: HashMap::new(),
         nudge_target: None,
         last_nudge: None,
-        go_freq: 2437,
+        go_freq: 2407 + 5 * oper,
+        probe_soon: true,
+        nudges_left: 0,
+        relisten_at: None,
+        wlan_power_save,
+        old_rmem,
         quit: false,
     };
     logln!(
-        "[smartview] P2P group channel forced to {} MHz (ch 6; 5 GHz is passive-scan only for P2P on this radio)",
+        "[smartview] Wi-Fi Direct: listen channel {listen}, group channel {oper} ({} MHz)",
         app.go_freq
     );
 
@@ -1504,6 +1620,9 @@ fn main() {
     };
 
     unsafe {
+        // SIGHUP: the terminal window was closed.
+        signal(SIGHUP, on_signal as *const () as usize);
+        signal(SIGQUIT, on_signal as *const () as usize);
         signal(SIGINT, on_signal as *const () as usize);
         signal(SIGTERM, on_signal as *const () as usize);
     }
@@ -1511,5 +1630,19 @@ fn main() {
     if let Err(e) = run(cfg) {
         elogln!("[smartview] error: {e}");
         process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn channel_follows_2ghz_station() {
+        assert_eq!(pick_channels(None, Some(2412)), (1, 1));
+        assert_eq!(pick_channels(None, Some(2422)), (6, 3));
+        assert_eq!(pick_channels(None, Some(5180)), (6, 6));
+        assert_eq!(pick_channels(None, None), (6, 6));
+        assert_eq!(pick_channels(Some(11), Some(2412)), (11, 11));
     }
 }

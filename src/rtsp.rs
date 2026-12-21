@@ -20,8 +20,31 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-const WFD_VIDEO_FORMATS: &str =
-    "00 00 03 10 0001ffff 1fffffff 00001fff 00 0000 0000 10 none none";
+/// Highest video mode offered to the phone.  Lower modes need less bitrate,
+/// which means less lag on a weak or shared Wi-Fi channel.
+#[derive(Clone, Copy)]
+pub enum Quality {
+    P720,
+    P1080,
+    Max,
+}
+
+impl Quality {
+    fn video_formats(self) -> &'static str {
+        match self {
+            Quality::P720 => "00 00 03 10 00008421 00000000 00000000 00 0000 0000 10 none none",
+            Quality::P1080 => "00 00 03 10 000194a1 00000000 00000000 00 0000 0000 10 none none",
+            Quality::Max => "00 00 03 10 0001ffff 1fffffff 00001fff 00 0000 0000 10 none none",
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Tuning {
+    pub latency_ms: u32,
+    pub sync: bool,
+    pub quality: Quality,
+}
 const WFD_AUDIO_CODECS: &str = "AAC 00000007 00";
 
 pub struct RtspSink {
@@ -32,7 +55,7 @@ pub struct RtspSink {
 impl RtspSink {
     /// Connect to the WFD source's RTSP server (the source listens on TCP
     /// 7236; the sink is the TCP client) and retry until the phone accepts.
-    pub fn start(peer_ip: &str, port: u16) -> Result<Self, String> {
+    pub fn start(peer_ip: &str, port: u16, tuning: Tuning) -> Result<Self, String> {
         let addr: SocketAddr = (peer_ip, port)
             .to_socket_addrs()
             .map_err(|e| format!("cannot resolve {peer_ip}:{port}: {e}"))?
@@ -41,7 +64,7 @@ impl RtspSink {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_thread = Arc::clone(&stop);
         logln!("[rtsp] sink will connect to phone RTSP at {addr} (RTP/UDP {port})");
-        let handle = thread::spawn(move || connect_loop(addr, stop_thread, port));
+        let handle = thread::spawn(move || connect_loop(addr, stop_thread, port, tuning));
         Ok(Self {
             stop,
             handle: Some(handle),
@@ -58,7 +81,7 @@ impl Drop for RtspSink {
     }
 }
 
-fn connect_loop(addr: SocketAddr, stop: Arc<AtomicBool>, port: u16) {
+fn connect_loop(addr: SocketAddr, stop: Arc<AtomicBool>, port: u16, tuning: Tuning) {
     let mut failures: u32 = 0;
     let mut last_log: Option<std::time::Instant> = None;
     while !stop.load(Ordering::SeqCst) {
@@ -76,7 +99,7 @@ fn connect_loop(addr: SocketAddr, stop: Arc<AtomicBool>, port: u16) {
                 let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
                 let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
                 let _ = stream.set_nodelay(true);
-                serve_connection(stream, &stop, port);
+                serve_connection(stream, &stop, port, tuning);
                 logln!("[rtsp] connection closed");
                 if !stop.load(Ordering::SeqCst) {
                     thread::sleep(Duration::from_millis(500));
@@ -191,10 +214,11 @@ struct ConnState {
     player: Option<Player>,
     sent_sink_options: bool,
     closing: bool,
+    tuning: Tuning,
 }
 
 impl ConnState {
-    fn new(rtp_port: u16) -> Self {
+    fn new(rtp_port: u16, tuning: Tuning) -> Self {
         Self {
             next_cseq: 1,
             pending: HashMap::new(),
@@ -204,6 +228,7 @@ impl ConnState {
             player: None,
             sent_sink_options: false,
             closing: false,
+            tuning,
         }
     }
 
@@ -211,7 +236,7 @@ impl ConnState {
         if self.player.is_some() {
             return;
         }
-        match Player::start(self.rtp_port) {
+        match Player::start(self.rtp_port, self.tuning) {
             Ok(player) => {
                 logln!("[gst] player starting on UDP/RTP port {}", self.rtp_port);
                 self.player = Some(player);
@@ -227,10 +252,13 @@ impl ConnState {
     }
 }
 
-fn serve_connection(mut stream: TcpStream, stop: &AtomicBool, port: u16) {
-    let mut state = ConnState::new(port);
+fn serve_connection(mut stream: TcpStream, stop: &AtomicBool, port: u16, tuning: Tuning) {
+    let mut state = ConnState::new(port, tuning);
     let mut buf: Vec<u8> = Vec::new();
     let mut tmp = [0u8; 4096];
+    // Ask for a fresh keyframe periodically: on a busy radio some RTP packets
+    // are lost in bursts, and a new IDR clears the resulting visual artifacts.
+    let mut last_idr: Option<Instant> = None;
 
     while !stop.load(Ordering::SeqCst) && !state.closing {
         while let Some(msg) = parse_message(&mut buf) {
@@ -242,6 +270,23 @@ fn serve_connection(mut stream: TcpStream, stop: &AtomicBool, port: u16) {
         }
         if state.closing {
             break;
+        }
+        if state.player.is_some() {
+            // With loss low again, refresh every 5 s instead of every 2 s so
+            // keyframe bursts do not add load to the shared radio.
+            let refresh_due = last_idr.is_none_or(|t| t.elapsed() >= Duration::from_secs(5));
+            let player_asked = state
+                .player
+                .as_ref()
+                .is_some_and(|p| p.need_idr.swap(false, Ordering::SeqCst));
+            if player_asked || refresh_due {
+                match send_idr_request(&mut stream, &mut state) {
+                    Ok(()) => last_idr = Some(Instant::now()),
+                    Err(e) => elogln!("[rtsp] keyframe request failed: {e}"),
+                }
+            }
+        } else {
+            last_idr = None;
         }
         match stream.read(&mut tmp) {
             Ok(0) => break,
@@ -326,7 +371,7 @@ fn handle_request(
                 if key.is_empty() {
                     continue;
                 }
-                if let Some(value) = parameter_value(key, state.rtp_port) {
+                if let Some(value) = parameter_value(key, state.rtp_port, state.tuning.quality) {
                     body.push_str(&format!("{key}: {value}\r\n"));
                 }
             }
@@ -533,6 +578,23 @@ fn send_play(stream: &mut TcpStream, state: &mut ConnState, url: &str) -> io::Re
     Ok(())
 }
 
+fn send_idr_request(stream: &mut TcpStream, state: &mut ConnState) -> io::Result<()> {
+    let cseq = state.next_cseq;
+    state.next_cseq += 1;
+    let body = "wfd_idr_request\r\n";
+    let mut req = format!("SET_PARAMETER rtsp://localhost/wfd1.0 RTSP/1.0\r\nCSeq: {cseq}\r\n");
+    if let Some(session) = &state.session {
+        req.push_str(&format!("Session: {session}\r\n"));
+    }
+    req.push_str(&format!(
+        "Content-Type: text/parameters\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    ));
+    stream.write_all(req.as_bytes())?;
+    logln!("[rtsp] -> keyframe (IDR) request (CSeq {cseq})");
+    Ok(())
+}
+
 fn send_reply(
     stream: &mut TcpStream,
     cseq: u32,
@@ -555,9 +617,9 @@ fn send_reply(
     stream.flush()
 }
 
-fn parameter_value(key: &str, rtp_port: u16) -> Option<String> {
+fn parameter_value(key: &str, rtp_port: u16, quality: Quality) -> Option<String> {
     let value = match key.to_ascii_lowercase().as_str() {
-        "wfd_video_formats" => WFD_VIDEO_FORMATS.to_string(),
+        "wfd_video_formats" => quality.video_formats().to_string(),
         "wfd_audio_codecs" | "wfd_audio_formats" => WFD_AUDIO_CODECS.to_string(),
         "wfd_client_rtp_ports" => {
             format!("RTP/AVP/UDP;unicast {rtp_port} 0 mode=play")
@@ -574,6 +636,7 @@ fn parameter_value(key: &str, rtp_port: u16) -> Option<String> {
 }
 
 struct Player {
+    need_idr: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
 }
@@ -702,79 +765,51 @@ fn build_player_command(
     port: u16,
     video_pid: Option<u16>,
     audio_pid: Option<u16>,
+    tuning: Tuning,
 ) -> Command {
     let caps = "application/x-rtp,media=(string)video,clock-rate=(int)90000,encoding-name=(string)MP2T,payload=(int)33";
     let mut cmd = Command::new("gst-launch-1.0");
-    cmd.arg("-q")
-        .arg("udpsrc")
-        .arg(format!("port={port}"))
+    for arg in ["-q", "udpsrc"] {
+        cmd.arg(arg);
+    }
+    cmd.arg(format!("port={port}"))
+        .arg("buffer-size=4194304")
         .arg(format!("caps={caps}"))
         .arg("!")
         .arg("rtpjitterbuffer")
-        .arg("latency=400")
+        .arg(format!("latency={}", tuning.latency_ms))
+        .arg("drop-on-latency=true")
         .arg("!")
         .arg("rtpmp2tdepay")
         .arg("!");
-    match (video_pid, audio_pid) {
-        (Some(v), Some(a)) => {
-            let vpad = format!("demux.video_0_{v:x}");
-            let apad = format!("demux.audio_0_{a:x}");
-            for arg in [
-                "tsdemux".to_string(),
-                "name=demux".to_string(),
-                vpad,
-                "!".to_string(),
-                "queue".to_string(),
-                "max-size-buffers=0".to_string(),
-                "max-size-bytes=0".to_string(),
-                "max-size-time=500000000".to_string(),
-                "!".to_string(),
-                "h264parse".to_string(),
-                "!".to_string(),
-                "avdec_h264".to_string(),
-                "!".to_string(),
-                "videoconvert".to_string(),
-                "!".to_string(),
-                "autovideosink".to_string(),
-                "sync=false".to_string(),
-                apad,
-                "!".to_string(),
-                "queue".to_string(),
-                "max-size-buffers=0".to_string(),
-                "max-size-bytes=0".to_string(),
-                "max-size-time=500000000".to_string(),
-                "!".to_string(),
-                "aacparse".to_string(),
-                "!".to_string(),
-                "avdec_aac".to_string(),
-                "!".to_string(),
-                "audioconvert".to_string(),
-                "!".to_string(),
-                "audioresample".to_string(),
-                "!".to_string(),
-                "autoaudiosink".to_string(),
-                "sync=false".to_string(),
-            ] {
-                cmd.arg(arg);
-            }
-        }
-        _ => {
-            // Fallback: video only, the original single-branch chain.
-            for arg in [
-                "tsdemux",
-                "!",
-                "h264parse",
-                "!",
-                "avdec_h264",
-                "!",
-                "videoconvert",
-                "!",
-                "autovideosink",
-                "sync=false",
-            ] {
-                cmd.arg(arg);
-            }
-        }
+
+    let sync = if tuning.sync { "sync=true" } else { "sync=false" };
+    // Keep only a short amount of data in each queue and drop the oldest data
+    // when playback falls behind, so lag cannot build up after a stall.
+    // The queue must still be a bit larger than the jitter buffer so synced
+    // sinks are not starved.
+    let queue_time_ms = u64::from(tuning.latency_ms) + 150;
+    let raw_queue = format!(
+        "queue leaky=downstream max-size-buffers=0 max-size-bytes=0 max-size-time={}",
+        queue_time_ms * 1_000_000
+    );
+    let enc_queue = raw_queue.clone();
+
+    // tsdemux buffers 700 ms unless told otherwise.  Scale its latency with
+    // the jitter buffer instead of adding a fixed 100 ms on top.
+    let ts_latency = (tuning.latency_ms / 2).clamp(10, 200);
+    let chain = match (video_pid, audio_pid) {
+        (Some(v), Some(a)) => format!(
+            "tsdemux name=demux latency={ts_latency} \
+             demux.video_0_{v:04x} ! {enc_queue} ! h264parse ! avdec_h264 ! {raw_queue} ! videoconvert ! autovideosink {sync} \
+             demux.audio_0_{a:04x} ! {enc_queue} ! aacparse ! avdec_aac ! audioconvert ! audioresample ! {raw_queue} ! autoaudiosink {sync}"
+        ),
+        _ => format!(
+            "tsdemux latency={ts_latency} ! h264parse ! avdec_h264 ! {raw_queue} ! videoconvert ! autovideosink {sync}"
+        ),
+    };
+    for arg in chain.split_whitespace() {
+        cmd.arg(arg);
     }
     // When the sink runs under sudo, make sure GStreamer can open the
     // desktop user's X display so the video window appears automatically.
@@ -862,7 +897,9 @@ fn build_player_command(
 }
 
 impl Player {
-    fn start(port: u16) -> Result<Self, String> {
+    fn start(port: u16, tuning: Tuning) -> Result<Self, String> {
+        let need_idr = Arc::new(AtomicBool::new(false));
+        let need_idr_thread = Arc::clone(&need_idr);
         let stop = Arc::new(AtomicBool::new(false));
         let stop_thread = Arc::clone(&stop);
         let handle = thread::spawn(move || {
@@ -879,7 +916,13 @@ impl Player {
                 ),
                 _ => logln!("[gst] could not read PAT/PMT; starting video-only player"),
             }
-            let mut cmd = build_player_command(port, video_pid, audio_pid);
+            let mut quick_failures = 0u32;
+            loop {
+            let mut cmd = build_player_command(port, video_pid, audio_pid, tuning);
+            crate::net::die_with_parent(&mut cmd);
+            let window_closed = Arc::new(AtomicBool::new(false));
+            let window_closed_reader = Arc::clone(&window_closed);
+            let mut idr_requested = false;
             let cmdline = cmd
                 .get_args()
                 .map(|a| a.to_string_lossy().into_owned())
@@ -921,6 +964,9 @@ impl Player {
                     let reader = io::BufReader::new(stderr);
                     for line in reader.lines().map_while(Result::ok) {
                         let line = line.trim();
+                        if line.contains("window was closed") {
+                            window_closed_reader.store(true, Ordering::SeqCst);
+                        }
                         if !line.is_empty() {
                             logln!("[gst] {line}");
                         }
@@ -945,6 +991,10 @@ impl Player {
                         break;
                     }
                     Ok(None) => {
+                        if !idr_requested && spawned_at.elapsed() >= Duration::from_millis(500) {
+                            idr_requested = true;
+                            need_idr_thread.store(true, Ordering::SeqCst);
+                        }
                         if !checked && spawned_at.elapsed() >= Duration::from_secs(2) {
                             checked = true;
                             logln!("[gst] pid {pid} still running after 2s: {}", proc_info(pid));
@@ -953,8 +1003,23 @@ impl Player {
                     }
                 }
             }
+            if stop_thread.load(Ordering::SeqCst) || window_closed.load(Ordering::SeqCst) {
+                break;
+            }
+            if spawned_at.elapsed() > Duration::from_secs(10) {
+                quick_failures = 0;
+            }
+            quick_failures += 1;
+            if quick_failures > 3 {
+                elogln!("[gst] player keeps failing; giving up until the next connection");
+                break;
+            }
+            logln!("[gst] restarting player");
+            thread::sleep(Duration::from_millis(500));
+            }
         });
         Ok(Self {
+            need_idr,
             stop,
             handle: Some(handle),
         })
@@ -996,9 +1061,9 @@ mod tests {
 
     #[test]
     fn reports_sink_capabilities() {
-        assert!(parameter_value("wfd_video_formats", 7236).unwrap().starts_with("00 00"));
+        assert!(parameter_value("wfd_video_formats", 7236, Quality::P720).unwrap().starts_with("00 00"));
         assert_eq!(
-            parameter_value("wfd_client_rtp_ports", 7236).unwrap(),
+            parameter_value("wfd_client_rtp_ports", 7236, Quality::P720).unwrap(),
             "RTP/AVP/UDP;unicast 7236 0 mode=play"
         );
     }
