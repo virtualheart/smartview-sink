@@ -9,13 +9,57 @@ Low-memory Rust Miracast / Wi-Fi Direct sink for Android Smart View.
 
 ## Dependencies
 
-System packages (no Rust crates) are listed in `requirements.txt`:
+There are **no Rust crate dependencies** (`Cargo.toml` uses `std` only). System packages are listed in `requirements.txt`.
+
+Update package lists first:
+
+```bash
+sudo apt update
+```
+
+**Core runtime — Wi-Fi Direct, DHCP and RTSP:**
+
+```bash
+sudo apt install -y wpasupplicant iw iproute2 dnsmasq-base dhcpcd-base sudo
+```
+
+**GStreamer playback (H.264 video + AAC audio):**
+
+```bash
+sudo apt install -y gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-libav gstreamer1.0-x
+```
+
+What each GStreamer package provides in this pipeline:
+- `gstreamer1.0-tools` — `gst-launch-1.0`
+- `gstreamer1.0-plugins-base` — `videoconvert`, `audioconvert`, `audioresample`
+- `gstreamer1.0-plugins-good` — `udpsrc`, `rtpjitterbuffer`, `rtpmp2tdepay`, `autovideosink`, `aacparse`, `autoaudiosink`, `pulsesink`
+- `gstreamer1.0-plugins-bad` — `tsdemux`, `h264parse`
+- `gstreamer1.0-libav` — `avdec_h264`, `avdec_aac`
+- `gstreamer1.0-x` — `xvimagesink` (X11 video output)
+
+**Optional debug capture (`--debug`, writes `.pcap`):**
+
+```bash
+sudo apt install -y tcpdump
+```
+
+**GUI (`gui/smartview-sink-gui`):**
+
+```bash
+sudo apt install -y python3 python3-tk
+```
+
+**Build from source:**
+
+```bash
+sudo apt install -y cargo rustc
+```
+
+Or install everything from `requirements.txt` at once:
 
 ```bash
 grep -vE '^\s*(#|$)' requirements.txt | xargs sudo apt install -y
 ```
-
-Core runtime: `wpasupplicant`, `iw`, `iproute2`, `dnsmasq-base`, `dhcpcd-base`, `sudo`, `gstreamer1.0-tools`, `gstreamer1.0-plugins-base`, `gstreamer1.0-plugins-good`, `gstreamer1.0-plugins-bad`, `gstreamer1.0-libav`, `gstreamer1.0-x`. Optional debug capture: `tcpdump`. GUI: `python3`, `python3-tk`.
 
 ## Build
 
