@@ -163,9 +163,12 @@ class SmartViewGui(tk.Tk):
             return {}
 
     def _save_settings(self):
+        role_value = dict((label, val) for label, val in ROLE_CHOICES).get(
+            self.role_var.get(), DEFAULT_SETTINGS["role"]
+        )
         data = {
             "name": self.name_var.get().strip(),
-            "role": self.role_var.get(),
+            "role": role_value,
             "quality": self.quality_var.get(),
             "latency": self.latency_var.get(),
             "sync": self.sync_var.get(),
@@ -182,6 +185,10 @@ class SmartViewGui(tk.Tk):
     def _apply_settings(self, s):
         self.name_var.set(s.get("name", DEFAULT_SETTINGS["name"]))
         role = s.get("role", DEFAULT_SETTINGS["role"])
+        # Accept both stored value ("client"/"auto"/"go") and older stored label.
+        label_to_value = {label: val for label, val in ROLE_CHOICES}
+        if role in label_to_value:
+            role = label_to_value[role]
         role_labels = {val: label for label, val in ROLE_CHOICES}
         self.role_var.set(role_labels.get(role, ROLE_CHOICES[0][0]))
         quality = s.get("quality", DEFAULT_SETTINGS["quality"])
