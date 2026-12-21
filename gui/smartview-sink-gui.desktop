@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=SmartView Sink
+Comment=Cast your Android phone screen and audio to this PC (Miracast sink)
+Exec=/home/smk/smartview-sink/gui/smartview-sink-gui
+Icon=/home/smk/smartview-sink/gui/smartview-sink-gui.svg
+Terminal=false
+Categories=Network;AudioVideo;Utility;
+StartupNotify=true
+StartupWMClass=SmartView Sink

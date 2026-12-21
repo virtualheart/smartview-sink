@@ -1,0 +1,802 @@
+#!/usr/bin/env python3
+"""SmartView Sink GUI — a small Tkinter front-end for smartview-sink.
+
+Runs the Rust sink with sudo (asking for the password once in a masked dialog)
+and streams its log into the window.  No third-party Python packages are used.
+"""
+
+import json
+import os
+import queue
+import re
+import signal
+import subprocess
+import sys
+import threading
+import time
+import tkinter as tk
+from pathlib import Path
+from tkinter import filedialog, messagebox, ttk
+
+APP_NAME = "SmartView Sink"
+APP_VERSION = "1.0.0"
+SINK_BIN = Path(
+    os.environ.get(
+        "SMARTVIEW_SINK_BIN",
+        "/home/smk/smartview-sink/target/release/smartview-sink",
+    )
+)
+SINK_DIR = SINK_BIN.parent.parent.parent
+DEFAULT_DEBUG_LOG = SINK_DIR / "temp" / "gui-debug.txt"
+SETTINGS_PATH = Path.home() / ".config" / "smartview-sink-gui" / "settings.json"
+
+# Palette
+BG = "#1e1f22"
+CARD = "#2b2d31"
+FIELD = "#1a1b1e"
+BORDER = "#3f4249"
+FG = "#e8eaed"
+MUTED = "#9aa0a6"
+ACCENT = "#4c9aff"
+GREEN = "#2ecc71"
+GREEN_DARK = "#239b56"
+RED = "#e74c3c"
+RED_DARK = "#b03a2e"
+AMBER = "#f1c40f"
+
+FONT = ("DejaVu Sans", 10)
+FONT_SMALL = ("DejaVu Sans", 9)
+FONT_BOLD = ("DejaVu Sans", 10, "bold")
+FONT_TITLE = ("DejaVu Sans", 16, "bold")
+FONT_LOG = ("DejaVu Sans Mono", 9)
+
+ROLE_CHOICES = [
+    ("Client — phone is GO (recommended)", "client"),
+    ("Auto", "auto"),
+    ("GO — PC is hotspot", "go"),
+]
+QUALITY_CHOICES = ["720p", "1080p", "max"]
+CHANNEL_CHOICES = ["Auto (follow wlan0)"] + [str(i) for i in range(1, 14)]
+DEFAULT_SETTINGS = {
+    "name": "Kali SmartView",
+    "role": "client",
+    "quality": "720p",
+    "latency": 50,
+    "sync": False,
+    "channel": CHANNEL_CHOICES[0],
+    "debug": False,
+}
+
+
+class PasswordDialog(tk.Toplevel):
+    def __init__(self, parent):
+        super().__init__(parent)
+        self.title("sudo password")
+        self.configure(bg=BG)
+        self.resizable(False, False)
+        self.result = None
+
+        wrap = tk.Frame(self, bg=CARD, highlightthickness=1, highlightbackground=BORDER, padx=18, pady=16)
+        wrap.pack(padx=12, pady=12)
+
+        tk.Label(wrap, text="Enter your sudo password", bg=CARD, fg=FG, font=FONT_BOLD).pack(anchor="w")
+        tk.Label(
+            wrap,
+            text="Needed to set up Wi-Fi Direct and start smartview-sink.\nThe password is kept in memory only.",
+            bg=CARD,
+            fg=MUTED,
+            font=FONT_SMALL,
+            justify="left",
+        ).pack(anchor="w", pady=(4, 10))
+
+        self.entry = tk.Entry(
+            wrap, show="•", width=32, bg=FIELD, fg=FG, insertbackground=FG,
+            relief="flat", highlightthickness=1, highlightbackground=BORDER,
+            highlightcolor=ACCENT, font=FONT,
+        )
+        self.entry.pack(fill="x", ipady=5)
+        self.entry.focus_set()
+
+        btns = tk.Frame(wrap, bg=CARD)
+        btns.pack(fill="x", pady=(14, 0))
+        tk.Button(
+            btns, text="Cancel", command=self._cancel, bg=FIELD, fg=FG,
+            activebackground=BORDER, activeforeground=FG, relief="flat",
+            padx=16, pady=5, cursor="hand2",
+        ).pack(side="right", padx=(8, 0))
+        tk.Button(
+            btns, text="OK", command=self._ok, bg=ACCENT, fg="#08111f",
+            activebackground="#6fb1ff", activeforeground="#08111f", relief="flat",
+            padx=22, pady=5, cursor="hand2", font=FONT_BOLD,
+        ).pack(side="right")
+
+        self.bind("<Return>", lambda _e: self._ok())
+        self.bind("<Escape>", lambda _e: self._cancel())
+        self.protocol("WM_DELETE_WINDOW", self._cancel)
+
+        self.update_idletasks()
+        x = parent.winfo_rootx() + (parent.winfo_width() - self.winfo_width()) // 2
+        y = parent.winfo_rooty() + (parent.winfo_height() - self.winfo_height()) // 2
+        self.geometry(f"+{max(x, 0)}+{max(y, 0)}")
+        self.transient(parent)
+        self.grab_set()
+        self.wait_window(self)
+
+    def _ok(self):
+        self.result = self.entry.get()
+        self.destroy()
+
+    def _cancel(self):
+        self.result = None
+        self.destroy()
+
+
+class SmartViewGui(tk.Tk):
+    def __init__(self):
+        super().__init__()
+        self.title(APP_NAME)
+        self.configure(bg=BG)
+        self.geometry("1040x720")
+        self.minsize(900, 620)
+
+        self.proc = None
+        self.app_pid = None
+        self.sudo_password = None
+        self.stopping = False
+        self.running = False
+        self.log_queue = queue.Queue()
+        self.settings = self._load_settings()
+
+        self._build_styles()
+        self._build_menu()
+        self._build_ui()
+        self._apply_settings(self.settings)
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
+        self.after(80, self._poll_log)
+        self.after(300, self._poll_process)
+
+    # ---------- settings ----------
+    def _load_settings(self):
+        try:
+            return json.loads(SETTINGS_PATH.read_text())
+        except Exception:
+            return {}
+
+    def _save_settings(self):
+        data = {
+            "name": self.name_var.get().strip(),
+            "role": self.role_var.get(),
+            "quality": self.quality_var.get(),
+            "latency": self.latency_var.get(),
+            "sync": self.sync_var.get(),
+            "channel": self.channel_var.get(),
+            "debug": self.debug_var.get(),
+            "geometry": self.geometry(),
+        }
+        try:
+            SETTINGS_PATH.parent.mkdir(parents=True, exist_ok=True)
+            SETTINGS_PATH.write_text(json.dumps(data, indent=2))
+        except Exception:
+            pass
+
+    def _apply_settings(self, s):
+        self.name_var.set(s.get("name", DEFAULT_SETTINGS["name"]))
+        role = s.get("role", DEFAULT_SETTINGS["role"])
+        role_labels = {val: label for label, val in ROLE_CHOICES}
+        self.role_var.set(role_labels.get(role, ROLE_CHOICES[0][0]))
+        quality = s.get("quality", DEFAULT_SETTINGS["quality"])
+        self.quality_var.set(quality if quality in QUALITY_CHOICES else DEFAULT_SETTINGS["quality"])
+        latency = int(s.get("latency", DEFAULT_SETTINGS["latency"]))
+        latency = max(20, min(300, latency))
+        self.latency_var.set(latency)
+        self.latency_scale.set(latency)
+        self.latency_label.config(text=f"{latency} ms")
+        self.sync_var.set(bool(s.get("sync", DEFAULT_SETTINGS["sync"])))
+        channel = s.get("channel", DEFAULT_SETTINGS["channel"])
+        self.channel_var.set(channel if channel in CHANNEL_CHOICES else DEFAULT_SETTINGS["channel"])
+        self.debug_var.set(bool(s.get("debug", DEFAULT_SETTINGS["debug"])))
+        geom = s.get("geometry")
+        if geom and re.match(r"^\d+x\d+\+-?\d+\+-?\d+$", geom):
+            # only apply size, keep default position centered-ish
+            size = geom.split("+")[0]
+            try:
+                w, h = size.split("x")
+                if int(w) >= 900 and int(h) >= 620:
+                    self.geometry(f"{w}x{h}")
+            except Exception:
+                pass
+
+    # ---------- styles ----------
+    def _build_styles(self):
+        style = ttk.Style(self)
+        style.theme_use("clam")
+        style.configure(
+            ".", background=BG, foreground=FG, font=FONT,
+            fieldbackground=FIELD, bordercolor=BORDER, lightcolor=FIELD,
+            darkcolor=FIELD, troughcolor=FIELD, focuscolor=ACCENT,
+        )
+        style.configure(
+            "TCombobox", fieldbackground=FIELD, background=FIELD, foreground=FG,
+            arrowcolor=FG, bordercolor=BORDER, lightcolor=FIELD, darkcolor=FIELD,
+            padding=5, relief="flat",
+        )
+        style.map(
+            "TCombobox",
+            fieldbackground=[("readonly", FIELD), ("disabled", CARD)],
+            foreground=[("readonly", FG), ("disabled", MUTED)],
+            selectbackground=[("readonly", FIELD)],
+            selectforeground=[("readonly", FG)],
+            bordercolor=[("focus", ACCENT)],
+        )
+        style.configure(
+            "TEntry", fieldbackground=FIELD, foreground=FG, bordercolor=BORDER,
+            lightcolor=FIELD, darkcolor=FIELD, insertcolor=FG, padding=5,
+        )
+        style.map("TEntry", bordercolor=[("focus", ACCENT)])
+        style.configure("TCheckbutton", background=CARD, foreground=FG, font=FONT)
+        style.map("TCheckbutton", background=[("active", CARD)], foreground=[("disabled", MUTED)])
+        style.configure(
+            "Horizontal.TScale", background=CARD, troughcolor=FIELD,
+            bordercolor=BORDER, lightcolor=ACCENT, darkcolor=ACCENT,
+        )
+        style.configure("TScrollbar", background=CARD, troughcolor=FIELD, bordercolor=FIELD,
+                        arrowcolor=FG, lightcolor=CARD, darkcolor=CARD)
+        style.map("TScrollbar", background=[("active", BORDER)])
+        self.option_add("*TCombobox*Listbox.background", FIELD)
+        self.option_add("*TCombobox*Listbox.foreground", FG)
+        self.option_add("*TCombobox*Listbox.selectBackground", ACCENT)
+        self.option_add("*TCombobox*Listbox.selectForeground", "#08111f")
+        self.option_add("*TCombobox*Listbox.font", FONT)
+
+    # ---------- menu ----------
+    def _build_menu(self):
+        opts = dict(
+            bg=CARD, fg=FG, activebackground=ACCENT, activeforeground="#08111f",
+            disabledforeground=MUTED, tearoff=False, bd=0, relief="flat",
+        )
+        menubar = tk.Menu(self, **opts)
+        self.configure(menu=menubar)
+
+        file_menu = tk.Menu(menubar, **opts)
+        file_menu.add_command(label="Save Log…", command=self._save_log)
+        file_menu.add_command(label="Clear Log", command=self._clear_log)
+        file_menu.add_separator()
+        file_menu.add_command(label="Exit", command=self._on_close)
+        menubar.add_cascade(label="File", menu=file_menu)
+
+        settings_menu = tk.Menu(menubar, **opts)
+        settings_menu.add_command(label="Reset Settings to Defaults", command=self._reset_settings)
+        menubar.add_cascade(label="Settings", menu=settings_menu)
+
+        help_menu = tk.Menu(menubar, **opts)
+        help_menu.add_command(label="About SmartView Sink", command=self._show_about)
+        menubar.add_cascade(label="Help", menu=help_menu)
+
+    def _reset_settings(self):
+        if not messagebox.askyesno(
+            APP_NAME, "Reset all settings to their default values?", parent=self
+        ):
+            return
+        self._apply_settings(dict(DEFAULT_SETTINGS))
+        self._save_settings()
+        self._append_log("[gui] settings reset to defaults")
+
+    def _show_about(self):
+        messagebox.showinfo(
+            f"About {APP_NAME}",
+            f"{APP_NAME} {APP_VERSION}\n\n"
+            "Miracast / Wi-Fi Direct receiver for Android Smart View.\n\n"
+            "Core: smartview-sink (Rust, standard library only)\n"
+            "  • Wi-Fi Direct P2P (PBC) and DHCP\n"
+            "  • RTSP / WFD capability negotiation\n"
+            "  • GStreamer H.264 + AAC playback\n\n"
+            "GUI: Python 3 + Tkinter\n"
+            f"Core binary: {SINK_BIN}\n"
+            f"Project: {SINK_DIR}\n\n"
+            "The GUI runs as your desktop user; sudo is used only\n"
+            "to start and stop the smartview-sink core.",
+            parent=self,
+        )
+
+    # ---------- UI ----------
+    def _build_ui(self):
+        # Header
+        header = tk.Frame(self, bg=BG)
+        header.pack(fill="x", padx=18, pady=(14, 10))
+        left = tk.Frame(header, bg=BG)
+        left.pack(side="left")
+        tk.Label(left, text="SmartView Sink", bg=BG, fg=FG, font=FONT_TITLE).pack(anchor="w")
+        tk.Label(
+            left,
+            text="Android Smart View / Miracast receiver  ·  Wi-Fi Direct + GStreamer",
+            bg=BG, fg=MUTED, font=FONT_SMALL,
+        ).pack(anchor="w")
+
+        self.status_pill = tk.Label(
+            header, text="●  Idle", bg=CARD, fg=MUTED, font=FONT_BOLD,
+            padx=14, pady=7, highlightthickness=1, highlightbackground=BORDER,
+        )
+        self.status_pill.pack(side="right", pady=4)
+
+        # Body
+        body = tk.Frame(self, bg=BG)
+        body.pack(fill="both", expand=True, padx=18, pady=(0, 12))
+        body.columnconfigure(0, weight=0)
+        body.columnconfigure(1, weight=1)
+        body.rowconfigure(0, weight=1)
+
+        # Left config column
+        leftcol = tk.Frame(body, bg=BG, width=340)
+        leftcol.grid(row=0, column=0, sticky="nsw", padx=(0, 14))
+        leftcol.grid_propagate(False)
+
+        cfg = tk.Frame(leftcol, bg=CARD, highlightthickness=1, highlightbackground=BORDER, padx=16, pady=14)
+        cfg.pack(fill="x")
+        tk.Label(cfg, text="CAST SETTINGS", bg=CARD, fg=MUTED, font=("DejaVu Sans", 8, "bold")).pack(anchor="w", pady=(0, 8))
+
+        self._field_label(cfg, "Device name on phone")
+        self.name_var = tk.StringVar()
+        self.name_entry = ttk.Entry(cfg, textvariable=self.name_var)
+        self.name_entry.pack(fill="x", pady=(0, 10))
+
+        self._field_label(cfg, "Wi-Fi Direct role")
+        self.role_var = tk.StringVar()
+        self.role_box = ttk.Combobox(cfg, textvariable=self.role_var, values=[r[0] for r in ROLE_CHOICES], state="readonly")
+        self.role_box.pack(fill="x", pady=(0, 10))
+
+        row = tk.Frame(cfg, bg=CARD)
+        row.pack(fill="x", pady=(0, 10))
+        qframe = tk.Frame(row, bg=CARD)
+        qframe.pack(side="left", fill="x", expand=True, padx=(0, 6))
+        self._field_label(qframe, "Quality")
+        self.quality_var = tk.StringVar()
+        self.quality_box = ttk.Combobox(qframe, textvariable=self.quality_var, values=QUALITY_CHOICES, state="readonly")
+        self.quality_box.pack(fill="x")
+        cframe = tk.Frame(row, bg=CARD)
+        cframe.pack(side="left", fill="x", expand=True, padx=(6, 0))
+        self._field_label(cframe, "Channel")
+        self.channel_var = tk.StringVar()
+        self.channel_box = ttk.Combobox(cframe, textvariable=self.channel_var, values=CHANNEL_CHOICES, state="readonly")
+        self.channel_box.pack(fill="x")
+
+        lrow = tk.Frame(cfg, bg=CARD)
+        lrow.pack(fill="x", pady=(0, 6))
+        self._field_label(lrow, "Jitter buffer latency")
+        self.latency_label = tk.Label(lrow, text="50 ms", bg=CARD, fg=ACCENT, font=FONT_BOLD)
+        self.latency_label.pack(side="right")
+        self.latency_var = tk.IntVar(value=50)
+        self.latency_scale = ttk.Scale(
+            cfg, from_=20, to=300, orient="horizontal",
+            command=self._on_latency, variable=self.latency_var,
+        )
+        self.latency_scale.pack(fill="x", pady=(0, 4))
+        tk.Label(cfg, text="Lower = less delay, higher = fewer drops on busy Wi-Fi", bg=CARD, fg=MUTED, font=("DejaVu Sans", 8)).pack(anchor="w", pady=(0, 8))
+
+        self.sync_var = tk.BooleanVar()
+        self.sync_check = ttk.Checkbutton(
+            cfg, text="A/V sync (adds latency)", variable=self.sync_var,
+            command=self._sync_sensitivity,
+        )
+        self.sync_check.pack(anchor="w", pady=(0, 4))
+
+        self.debug_var = tk.BooleanVar()
+        self.debug_check = ttk.Checkbutton(
+            cfg, text="Debug capture (.txt + .pcap)", variable=self.debug_var,
+        )
+        self.debug_check.pack(anchor="w")
+        tk.Label(
+            cfg, text=f"Saves to {DEFAULT_DEBUG_LOG.parent}/", bg=CARD, fg=MUTED,
+            font=("DejaVu Sans", 8),
+        ).pack(anchor="w", pady=(0, 2))
+
+        # Action buttons
+        actions = tk.Frame(leftcol, bg=BG)
+        actions.pack(fill="x", pady=(12, 0))
+        self.start_btn = tk.Button(
+            actions, text="▶  Start Casting", command=self._start,
+            bg=GREEN, fg="#07230f", activebackground="#58e394",
+            activeforeground="#07230f", relief="flat", font=FONT_BOLD,
+            padx=16, pady=10, cursor="hand2", disabledforeground="#5b7a67",
+        )
+        self.start_btn.pack(side="left", fill="x", expand=True, padx=(0, 6))
+        self.stop_btn = tk.Button(
+            actions, text="■  Stop", command=self._stop,
+            bg=RED, fg="#2a0805", activebackground="#ff7b6b",
+            activeforeground="#2a0805", relief="flat", font=FONT_BOLD,
+            padx=16, pady=10, cursor="hand2", state="disabled",
+            disabledforeground="#7a5350",
+        )
+        self.stop_btn.pack(side="left", fill="x", expand=True, padx=(6, 0))
+
+        self.hint = tk.Label(
+            leftcol,
+            text="Start asks for your sudo password.  On the phone open\nSmart View / Wireless display and pick the device name.",
+            bg=BG, fg=MUTED, font=FONT_SMALL, justify="left",
+        )
+        self.hint.pack(anchor="w", pady=(10, 0))
+
+        # Right log column
+        right = tk.Frame(body, bg=CARD, highlightthickness=1, highlightbackground=BORDER)
+        right.grid(row=0, column=1, sticky="nsew")
+        right.rowconfigure(1, weight=1)
+        right.columnconfigure(0, weight=1)
+
+        loghead = tk.Frame(right, bg=CARD)
+        loghead.grid(row=0, column=0, sticky="ew", padx=12, pady=(10, 6))
+        tk.Label(loghead, text="LIVE LOG", bg=CARD, fg=MUTED, font=("DejaVu Sans", 8, "bold")).pack(side="left")
+        tk.Button(
+            loghead, text="Save log…", command=self._save_log, bg=FIELD, fg=FG,
+            activebackground=BORDER, activeforeground=FG, relief="flat",
+            font=FONT_SMALL, padx=10, pady=3, cursor="hand2",
+        ).pack(side="right", padx=(6, 0))
+        tk.Button(
+            loghead, text="Clear", command=self._clear_log, bg=FIELD, fg=FG,
+            activebackground=BORDER, activeforeground=FG, relief="flat",
+            font=FONT_SMALL, padx=10, pady=3, cursor="hand2",
+        ).pack(side="right")
+
+        text_wrap = tk.Frame(right, bg=FIELD, highlightthickness=1, highlightbackground=BORDER)
+        text_wrap.grid(row=1, column=0, sticky="nsew", padx=12, pady=(0, 8))
+        text_wrap.rowconfigure(0, weight=1)
+        text_wrap.columnconfigure(0, weight=1)
+        self.log_text = tk.Text(
+            text_wrap, bg=FIELD, fg=FG, insertbackground=FG, relief="flat",
+            font=FONT_LOG, wrap="word", state="disabled", padx=10, pady=8,
+            selectbackground=ACCENT, selectforeground="#08111f",
+        )
+        self.log_text.grid(row=0, column=0, sticky="nsew")
+        scroll = ttk.Scrollbar(text_wrap, orient="vertical", command=self.log_text.yview)
+        scroll.grid(row=0, column=1, sticky="ns")
+        self.log_text.configure(yscrollcommand=scroll.set)
+        self.log_text.tag_configure("err", foreground="#ff8a80")
+        self.log_text.tag_configure("warn", foreground="#ffd166")
+        self.log_text.tag_configure("ok", foreground="#7ee787")
+        self.log_text.tag_configure("muted", foreground=MUTED)
+
+        foot = tk.Frame(right, bg=CARD)
+        foot.grid(row=2, column=0, sticky="ew", padx=12, pady=(0, 8))
+        self.autoscroll_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(foot, text="Auto-scroll", variable=self.autoscroll_var).pack(side="left")
+        tk.Label(foot, text=str(SINK_BIN), bg=CARD, fg=MUTED, font=("DejaVu Sans", 8)).pack(side="right")
+
+    def _field_label(self, parent, text):
+        tk.Label(parent, text=text, bg=CARD, fg=FG, font=FONT_SMALL).pack(anchor="w", pady=(0, 3))
+
+    def _on_latency(self, value):
+        val = int(round(float(value) / 5.0) * 5)
+        val = max(20, min(300, val))
+        self.latency_label.config(text=f"{val} ms")
+
+    def _sync_sensitivity(self):
+        # Kept for clarity; the jitter-buffer slider should always stay usable.
+        pass
+
+    # ---------- logging ----------
+    def _append_log(self, line):
+        line = line.rstrip("\r\n")
+        if not line:
+            return
+        tag = None
+        low = line.lower()
+        if any(k in low for k in ("error", "failed", "failure", "exited unexpectedly", "incorrect password", "sorry, try again")):
+            tag = "err"
+        elif any(k in low for k in ("retry", "timed out", "timeout", "warn")):
+            tag = "warn"
+        elif any(k in low for k in ("play accepted", "group started", "ready on", "settings restored", "still running")):
+            tag = "ok"
+        self.log_text.configure(state="normal")
+        self.log_text.insert("end", line + "\n", (tag,) if tag else ())
+        # keep memory bounded
+        if int(self.log_text.index("end-1c").split(".")[0]) > 4000:
+            self.log_text.delete("1.0", "500.0")
+        self.log_text.configure(state="disabled")
+        if self.autoscroll_var.get():
+            self.log_text.see("end")
+
+    def _set_status(self, text, color=MUTED, bg=CARD):
+        self.status_pill.config(text=f"●  {text}", fg=color, bg=bg)
+
+    def _update_status_from_line(self, line):
+        if "GROUP STARTED:" in line:
+            self._set_status("Wi-Fi Direct connected", ACCENT)
+        elif "GO negotiation succeeded" in line:
+            self._set_status("Pairing…", AMBER)
+        elif "provision discovery" in line:
+            self._set_status("Pairing…", AMBER)
+        elif "GROUP-FORMATION-FAILURE" in line:
+            self._set_status("Pairing failed — retrying", RED)
+        elif "PLAY accepted" in line:
+            self._set_status("Streaming", GREEN, "#173326")
+        elif "player started" in line or "starting player" in line:
+            self._set_status("Starting video…", ACCENT)
+        elif "player exited unexpectedly" in line:
+            self._set_status("Player error — restarting", RED)
+        elif "GROUP REMOVED" in line or "trigger method: TEARDOWN" in line:
+            if self.running:
+                self._set_status("Waiting for phone…", AMBER)
+        elif "ready on" in line and self.running:
+            self._set_status("Advertising — pick device on phone", ACCENT)
+        elif "stopped; wpa_supplicant runtime settings restored" in line:
+            self._set_status("Stopped", MUTED)
+
+    def _poll_log(self):
+        try:
+            while True:
+                line = self.log_queue.get_nowait()
+                if line is None:
+                    continue
+                self._append_log(line)
+                self._update_status_from_line(line)
+        except queue.Empty:
+            pass
+        self.after(80, self._poll_log)
+
+    # ---------- process ----------
+    def _build_args(self):
+        args = [
+            "--name", self.name_var.get().strip() or "Kali SmartView",
+            "--role", dict((label, val) for label, val in ROLE_CHOICES).get(self.role_var.get(), "client"),
+            "--quality", self.quality_var.get() or "720p",
+            "--latency", str(int(round(self.latency_scale.get() / 5.0) * 5)),
+        ]
+        if self.sync_var.get():
+            args.append("--sync")
+        channel = self.channel_var.get()
+        if channel.isdigit():
+            args.extend(["--channel", channel])
+        if self.debug_var.get():
+            DEFAULT_DEBUG_LOG.parent.mkdir(parents=True, exist_ok=True)
+            args.extend(["--debug", str(DEFAULT_DEBUG_LOG)])
+        return args
+
+    def _check_existing(self):
+        try:
+            out = subprocess.check_output(["pgrep", "-x", "smartview-sink"], text=True).strip()
+        except subprocess.CalledProcessError:
+            return None
+        except Exception:
+            return None
+        pids = [p for p in out.splitlines() if p.strip()]
+        return pids[0] if pids else None
+
+    def _ask_password(self):
+        dlg = PasswordDialog(self)
+        return dlg.result
+
+    def _validate_sudo(self, password):
+        try:
+            res = subprocess.run(
+                ["sudo", "-S", "-p", "", "-v"],
+                input=password + "\n",
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=15,
+            )
+            return res.returncode == 0
+        except Exception:
+            return False
+
+    def _set_running_ui(self, running):
+        self.running = running
+        state = "normal" if not running else "disabled"
+        for w in (self.name_entry, self.role_box, self.quality_box, self.channel_box,
+                  self.latency_scale, self.debug_check):
+            try:
+                w.configure(state=state)
+            except Exception:
+                pass
+        self.start_btn.configure(state="disabled" if running else "normal")
+        self.stop_btn.configure(state="normal" if running else "disabled")
+
+    def _start(self):
+        if self.running:
+            return
+        if not SINK_BIN.exists():
+            messagebox.showerror(APP_NAME, f"smartview-sink binary not found:\n{SINK_BIN}", parent=self)
+            return
+        existing = self._check_existing()
+        if existing:
+            messagebox.showwarning(
+                APP_NAME,
+                f"smartview-sink is already running (PID {existing}).\n"
+                "Stop it in its terminal first, then press Start here.",
+                parent=self,
+            )
+            return
+        if not self.sudo_password or not self._validate_sudo(self.sudo_password):
+            while True:
+                pw = self._ask_password()
+                if pw is None:
+                    return
+                if self._validate_sudo(pw):
+                    self.sudo_password = pw
+                    break
+                messagebox.showerror(APP_NAME, "Incorrect sudo password. Please try again.", parent=self)
+
+        self._save_settings()
+        try:
+            args = self._build_args()
+        except Exception as e:
+            messagebox.showerror(APP_NAME, f"Invalid settings: {e}", parent=self)
+            return
+
+        cmd = ["sudo", "-S", "-p", "", str(SINK_BIN)] + args
+        self._append_log("$ " + " ".join(cmd))
+        self.stopping = False
+        self.app_pid = None
+        try:
+            self.proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                bufsize=1,
+                cwd=str(SINK_DIR),
+                env=os.environ.copy(),
+            )
+            try:
+                self.proc.stdin.write(self.sudo_password + "\n")
+                self.proc.stdin.flush()
+            except Exception:
+                pass
+        except Exception as e:
+            messagebox.showerror(APP_NAME, f"Could not start smartview-sink:\n{e}", parent=self)
+            return
+
+        self._set_running_ui(True)
+        self._set_status("Starting…", ACCENT)
+        t = threading.Thread(target=self._reader, args=(self.proc,), daemon=True)
+        t.start()
+        threading.Thread(target=self._find_app_pid, args=(self.proc.pid,), daemon=True).start()
+
+    def _reader(self, proc):
+        try:
+            for line in proc.stdout:
+                self.log_queue.put(line)
+        except Exception:
+            pass
+        finally:
+            try:
+                proc.stdout.close()
+            except Exception:
+                pass
+
+    def _find_app_pid(self, sudo_pid):
+        deadline = time.time() + 4.0
+        while time.time() < deadline:
+            try:
+                raw = Path(f"/proc/{sudo_pid}/task/{sudo_pid}/children").read_text().split()
+            except Exception:
+                raw = []
+            for c in raw:
+                try:
+                    comm = Path(f"/proc/{c}/comm").read_text().strip()
+                except Exception:
+                    continue
+                if comm == "smartview-sink":
+                    self.app_pid = int(c)
+                    return
+            if self.proc is None or self.proc.poll() is not None:
+                return
+            time.sleep(0.05)
+
+    def _sudo_signal(self, sig, target=None):
+        args = ["sudo", "-S", "-p", "", "kill", "-s", sig, str(target)] if target else [
+            "sudo", "-S", "-p", "", "pkill", "-s", sig, "-f",
+            r"/target/release/smartview-sink",
+        ]
+        try:
+            subprocess.run(
+                args, input=(self.sudo_password or "") + "\n", text=True,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10,
+            )
+        except Exception:
+            pass
+
+    def _stop(self, on_close=False):
+        if not self.running or self.stopping:
+            return
+        self.stopping = True
+        self._set_status("Stopping…", AMBER)
+        self.stop_btn.configure(state="disabled")
+        threading.Thread(target=self._stop_worker, args=(on_close,), daemon=True).start()
+
+    def _stop_worker(self, on_close=None):
+        pid = self.app_pid
+        wait = 0.0
+        while pid is None and wait < 1.0:
+            time.sleep(0.1)
+            pid = self.app_pid
+            wait += 0.1
+        self._sudo_signal("INT", pid)
+        deadline = time.time() + 5.0
+        while time.time() < deadline:
+            if self.proc is None or self.proc.poll() is not None:
+                return
+            time.sleep(0.1)
+        self._sudo_signal("TERM", pid)
+        deadline = time.time() + 2.0
+        while time.time() < deadline:
+            if self.proc is None or self.proc.poll() is not None:
+                return
+            time.sleep(0.1)
+        self._sudo_signal("KILL", pid)
+
+    def _poll_process(self):
+        if self.running and self.proc is not None:
+            rc = self.proc.poll()
+            if rc is not None:
+                was_stopping = self.stopping
+                self.running = False
+                self.stopping = False
+                self.app_pid = None
+                self.proc = None
+                self._set_running_ui(False)
+                if was_stopping:
+                    self._set_status("Stopped", MUTED)
+                elif rc == 0:
+                    self._set_status("Stopped", MUTED)
+                else:
+                    self._set_status(f"Exited ({rc})", RED)
+        self.after(250, self._poll_process)
+
+    # ---------- misc ----------
+    def _clear_log(self):
+        self.log_text.configure(state="normal")
+        self.log_text.delete("1.0", "end")
+        self.log_text.configure(state="disabled")
+
+    def _save_log(self):
+        content = self.log_text.get("1.0", "end-1c")
+        if not content.strip():
+            messagebox.showinfo(APP_NAME, "Log is empty.", parent=self)
+            return
+        path = filedialog.asksaveasfilename(
+            parent=self, title="Save log", defaultextension=".txt",
+            initialfile="smartview-gui.log",
+            filetypes=[("Text files", "*.txt"), ("All files", "*")],
+        )
+        if path:
+            try:
+                Path(path).write_text(content + "\n")
+            except Exception as e:
+                messagebox.showerror(APP_NAME, f"Could not save log:\n{e}", parent=self)
+
+    def _on_close(self):
+        if self.running:
+            if not messagebox.askyesno(APP_NAME, "Casting is active. Stop the sink and exit?", parent=self):
+                return
+            self._save_settings()
+            pid = self.app_pid
+            if pid is None and self.proc is not None:
+                # wait briefly for pid discovery
+                for _ in range(10):
+                    if self.app_pid:
+                        pid = self.app_pid
+                        break
+                    time.sleep(0.05)
+            self._sudo_signal("INT", pid)
+            deadline = time.time() + 5.0
+            while time.time() < deadline:
+                if self.proc is None or self.proc.poll() is not None:
+                    break
+                time.sleep(0.1)
+            else:
+                self._sudo_signal("TERM", pid)
+                time.sleep(0.5)
+            self._save_settings()
+        self._save_settings()
+        self.destroy()
+
+
+def main():
+    if not SINK_BIN.exists():
+        print(f"warning: smartview-sink binary not found at {SINK_BIN}", file=sys.stderr)
+    app = SmartViewGui()
+    app.mainloop()
+
+
+if __name__ == "__main__":
+    main()
