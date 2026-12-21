@@ -4,12 +4,12 @@
 Runs a GStreamer pipeline, detects black letterbox/pillarbox borders in the
 decoded video (some phones send a portrait image centered inside a 1280x720
 frame), crops those borders with `videocrop`, and resizes the video window to
-fit the screen when the phone rotates.  A normal `glimagesink` keeps the
-content aspect ratio correct whenever the user resizes the window.
+fit the screen when the phone rotates.  The X11 sink keeps the content
+aspect ratio correct whenever the user resizes the window.
 
 Usage: gst-smart-player.py '<gst-launch pipeline description>'
 The pipeline must contain a `videocrop name=smartcrop` element and a
-`glimagesink name=smartsink` element.
+`ximagesink name=smartsink` element.
 """
 
 import ctypes
@@ -41,6 +41,15 @@ class X11:
             self.x = ctypes.CDLL(name)
             self.x.XOpenDisplay.argtypes = [ctypes.c_char_p]
             self.x.XOpenDisplay.restype = ctypes.c_void_p
+            class XClassHint(ctypes.Structure):
+                _fields_ = [("res_name", ctypes.c_void_p), ("res_class", ctypes.c_void_p)]
+            self._XClassHint = XClassHint
+            self.x.XGetClassHint.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_ulong,
+                ctypes.POINTER(XClassHint),
+            ]
+            self.x.XGetClassHint.restype = ctypes.c_int
             self.x.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
             self.x.XDefaultRootWindow.restype = ctypes.c_ulong
             self.x.XDefaultScreen.argtypes = [ctypes.c_void_p]
@@ -90,6 +99,15 @@ class X11:
             self.x.XStoreName.restype = ctypes.c_int
             self.x.XFlush.argtypes = [ctypes.c_void_p]
             self.x.XFlush.restype = ctypes.c_int
+            # Closing the video window makes ximagesink draw once more into
+            # the destroyed window; Xlib's default handler would abort the
+            # process with BadDrawable before GStreamer can report the close
+            # on its message bus.  Swallow async X draw errors here.
+            handler_type = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)
+            self._x_error_handler = handler_type(lambda _dpy, _ev: 0)
+            self.x.XSetErrorHandler.argtypes = [handler_type]
+            self.x.XSetErrorHandler.restype = ctypes.c_void_p
+            self.x.XSetErrorHandler(self._x_error_handler)
             self.dpy = self.x.XOpenDisplay(None)
             self.ok = bool(self.dpy)
         except Exception as exc:  # pragma: no cover - best effort only
@@ -117,6 +135,21 @@ class X11:
             return text
         return ""
 
+    def _class(self, win):
+        try:
+            hint = self._XClassHint()
+            if not self.x.XGetClassHint(self.dpy, win, ctypes.byref(hint)):
+                return "", ""
+            name = ctypes.string_at(hint.res_name).decode("utf-8", "replace") if hint.res_name else ""
+            cls = ctypes.string_at(hint.res_class).decode("utf-8", "replace") if hint.res_class else ""
+            if hint.res_name:
+                self.x.XFree(hint.res_name)
+            if hint.res_class:
+                self.x.XFree(hint.res_class)
+            return name, cls
+        except Exception:
+            return "", ""
+
     def find_video_window(self):
         if not self.ok:
             return None
@@ -128,7 +161,15 @@ class X11:
             seen += 1
             try:
                 name = self._name(win)
-                if name in ("OpenGL renderer", "SmartView Sink") or "gst-launch" in name:
+                cls_name, cls_class = self._class(win)
+                is_gst = (
+                    "GStreamer" in cls_class
+                    or "GStreamer" in cls_name
+                    or "gst-launch" in name
+                    or "gst-launch" in cls_name
+                    or "ximagesink" in cls_name.lower()
+                )
+                if is_gst or name in ("OpenGL renderer", "SmartView Sink"):
                     r = ctypes.c_ulong()
                     x = ctypes.c_int()
                     y = ctypes.c_int()
@@ -152,6 +193,33 @@ class X11:
             except Exception:
                 continue
         return None
+
+    def window_alive(self, win):
+        if not self.ok or not win:
+            return False
+        try:
+            r = ctypes.c_ulong()
+            x = ctypes.c_int()
+            y = ctypes.c_int()
+            w = ctypes.c_uint()
+            h = ctypes.c_uint()
+            bw = ctypes.c_uint()
+            depth = ctypes.c_uint()
+            return bool(
+                self.x.XGetGeometry(
+                    self.dpy,
+                    win,
+                    ctypes.byref(r),
+                    ctypes.byref(x),
+                    ctypes.byref(y),
+                    ctypes.byref(w),
+                    ctypes.byref(h),
+                    ctypes.byref(bw),
+                    ctypes.byref(depth),
+                )
+            )
+        except Exception:
+            return False
 
     def rename(self, win, title="SmartView Sink"):
         if not self.ok or not win:
@@ -205,18 +273,24 @@ class SmartPlayer:
         self.x11 = X11()
         self.xid = None
         self.frames = 0
-        self.pending = None
-        self.stable = 0
+        self.history = []
         self.crop_now = None
+        self.applied_crop = None
         self.applied = False
         self.fit_aspect = None
         self.fit_landscape = None
         self.last_aspect = None
+        self.last_apply_time = 0.0
+        self.last_fit_time = 0.0
+        self.fit_pending = False
         self.idle_queued = False
+        self.closing = False
         self.quit_code = 0
 
     def on_buffer(self, pad, info):
         self.frames += 1
+        if self.closing:
+            return Gst.PadProbeReturn.OK
         # Inspect roughly 6 frames per second: plenty for orientation/borders.
         if self.frames % 5 != 1:
             return Gst.PadProbeReturn.OK
@@ -256,78 +330,122 @@ class SmartPlayer:
                 return Gst.PadProbeReturn.OK
             bbox = self.detect_bbox(luma, w, h, stride, bytes_pp, y_off)
             if bbox is None:
-                self.pending = None
-                self.stable = 0
+                # Mostly dark, corrupt or transitional frame: keep the current crop.
                 return Gst.PadProbeReturn.OK
-            if self.pending is not None and all(abs(a - b) <= 10 for a, b in zip(bbox, self.pending)):
-                self.stable += 1
-            else:
-                self.pending = bbox
-                self.stable = 1
-            if self.stable >= 3:
-                self.queue_apply(self.make_crop(bbox, w, h), w, h)
+            now = time.monotonic()
+            self.history.append((now, bbox))
+            cutoff = now - 2.4
+            self.history = [(t, b) for t, b in self.history if t >= cutoff][-24:]
+            self.maybe_apply_history(now, w, h)
         except Exception as exc:
             # Never break playback because border detection hiccuped.
             if self.frames < 30:
                 log(f"crop probe: {exc}")
         return Gst.PadProbeReturn.OK
 
+    def maybe_apply_history(self, now, w, h):
+        # Require a consistent result over at least ~1 second and several
+        # samples so packet-loss artifacts cannot make the crop/window jump.
+        samples = [(t, b) for t, b in self.history if now - t <= 2.2]
+        if len(samples) < 6:
+            return
+        if samples[-1][0] - samples[0][0] < 0.9:
+            return
+        coords = [[b[i] for _, b in samples] for i in range(4)]
+        med = tuple(sorted(c)[len(c) // 2] for c in coords)
+        close = [b for _, b in samples if all(abs(b[i] - med[i]) <= 18 for i in range(4))]
+        if len(close) < max(5, int(0.7 * len(samples))):
+            return
+        crop = self.make_crop(med, w, h)
+        if crop == self.applied_crop:
+            return
+        if now - self.last_apply_time < 0.8:
+            return
+        if self.applied_crop and all(abs(a - b) <= 12 for a, b in zip(crop, self.applied_crop)):
+            return
+        self.history.clear()
+        self.last_apply_time = now
+        self.queue_apply(crop, w, h)
+
+    @staticmethod
+    def _main_run(indices, max_gap=4):
+        if not indices:
+            return []
+        best = [indices[0]]
+        start = 0
+        for i in range(1, len(indices)):
+            if indices[i] - indices[i - 1] > max_gap + 1:
+                if i - start > len(best):
+                    best = indices[start:i]
+                start = i
+        if len(indices) - start > len(best):
+            best = indices[start:]
+        return best
+
     @staticmethod
     def detect_bbox(luma, w, h, stride, bytes_pp=1, y_off=0):
+        # Sample a coarse grid and require a meaningful fraction of bright
+        # pixels per column, then look for rows only inside the detected
+        # content columns.  Single noise/artifact pixels in the black
+        # pillarbox must not count as picture content.
         step_x = max(1, w // 160)
         step_y = max(1, h // 90)
         threshold = 34
-        left, right = w, -1
-        top, bottom = h, -1
-        for sy in range(0, h, step_y):
-            base = sy * stride
-            row_start = base + y_off
-            row_end = base + w * bytes_pp
-            row = luma[row_start:row_end]
-            if not row:
-                continue
-            row_left = None
-            row_right = None
-            if bytes_pp == 1:
-                for sx in range(0, w, step_x):
-                    if row[sx] > threshold:
-                        if row_left is None:
-                            row_left = sx
-                        row_right = sx
-            else:
-                for sx in range(0, w, step_x):
-                    off = sx * bytes_pp
-                    # For packed RGB(A), treat any strong channel as content.
-                    if y_off == 0 and bytes_pp == 4:
-                        val = row[off] | row[off + 1] | row[off + 2]
-                    else:
-                        val = row[off]
-                    if val > threshold:
-                        if row_left is None:
-                            row_left = sx
-                        row_right = sx
-            if row_left is not None:
-                if row_left < left:
-                    left = row_left
-                if row_right > right:
-                    right = row_right
-                if sy < top:
-                    top = sy
-                bottom = sy
-        if right < left or bottom < top:
+        nx = len(range(0, w, step_x))
+        ny = len(range(0, h, step_y))
+        if nx < 8 or ny < 8:
             return None
-        # Convert sampled pixel coordinates to exclusive rectangle bounds.
-        return (
-            max(0, left - step_x),
-            max(0, top - step_y),
-            min(w, right + step_x + 1),
-            min(h, bottom + step_y + 1),
+        grid = []
+        col_hits = [0] * nx
+        for sy in range(0, h, step_y):
+            base = sy * stride + y_off
+            row = bytearray(nx)
+            for ix, sx in enumerate(range(0, w, step_x)):
+                if bytes_pp == 1:
+                    val = luma[base + sx]
+                else:
+                    off = base + sx * bytes_pp
+                    if y_off == 0 and bytes_pp == 4:
+                        val = luma[off] | luma[off + 1] | luma[off + 2]
+                    else:
+                        val = luma[off]
+                if val > threshold:
+                    row[ix] = 1
+                    col_hits[ix] += 1
+            grid.append(row)
+        total = sum(col_hits)
+        # If almost everything is black (screen off, transition or badly
+        # corrupted frame), don't guess a crop.
+        if total < 0.035 * nx * ny:
+            return None
+        col_need = max(2, int(ny * 0.06))
+        cols = SmartPlayer._main_run([i for i, c in enumerate(col_hits) if c >= col_need])
+        if not cols:
+            return None
+        row_need = max(2, int(len(cols) * 0.035))
+        rows = SmartPlayer._main_run(
+            [iy for iy, row in enumerate(grid) if sum(row[ix] for ix in cols) >= row_need]
         )
+        if not rows:
+            return None
+        left = cols[0] * step_x
+        right = (cols[-1] + 1) * step_x
+        top = rows[0] * step_y
+        bottom = (rows[-1] + 1) * step_y
+        # Never crop more than a sane border from the frame edges: this keeps
+        # a mostly-black phone UI from being cropped down to a tiny icon.
+        left = min(left, int(w * 0.42))
+        right = max(right, w - int(w * 0.42))
+        top = min(top, int(h * 0.12))
+        bottom = max(bottom, h - int(h * 0.12))
+        if right - left < w * 0.20 or bottom - top < h * 0.55:
+            return None
+        return (left, top, right, bottom)
 
     @staticmethod
     def make_crop(bbox, w, h):
         l, t, r, b = bbox
-        # Pad the detected content by a few pixels to avoid cutting an edge.
+        # Pad the detected content by a couple of pixels to avoid cutting an edge.
         l = max(0, l - 2)
         t = max(0, t - 2)
         r = min(w, r + 2)
@@ -369,6 +487,7 @@ class SmartPlayer:
             self.crop.set_property("right", right)
             self.crop.set_property("bottom", bottom)
             self.applied = True
+            self.applied_crop = crop
             out_w = w - left - right
             out_h = h - top - bottom
             aspect = out_w / out_h if out_h else w / h
@@ -383,6 +502,7 @@ class SmartPlayer:
         return False
 
     def maybe_fit(self, aspect):
+        now = time.monotonic()
         landscape = aspect >= 1.0
         changed = self.fit_aspect is None or landscape != self.fit_landscape
         if self.fit_aspect and not changed:
@@ -390,13 +510,16 @@ class SmartPlayer:
             changed = ratio > 1.30 or ratio < 0.77
         if self.fit_aspect is not None and not changed:
             return
+        if self.fit_aspect is not None and now - self.last_fit_time < 1.5:
+            return
         self.fit_aspect = aspect
         self.fit_landscape = landscape
+        self.last_fit_time = now
         self.fit_pending = True
         self.try_fit_pending()
 
     def try_fit_pending(self):
-        if not getattr(self, "fit_pending", False):
+        if self.closing or not self.fit_pending:
             return
         if self.xid is None:
             self.xid = self.x11.find_video_window()
@@ -407,12 +530,22 @@ class SmartPlayer:
             self.fit_pending = False
 
     def poll_window(self):
+        if self.closing:
+            return False
         if self.xid is None:
             self.xid = self.x11.find_video_window()
             if self.xid:
                 self.x11.rename(self.xid)
                 log("video window ready")
                 self.try_fit_pending()
+        elif not self.x11.window_alive(self.xid):
+            # ximagesink does not always report a destroyed X window on its
+            # bus; notice the window disappearing ourselves and tell the core.
+            self.closing = True
+            print("window was closed", file=sys.stderr, flush=True)
+            self.quit_code = 42
+            self.loop.quit()
+            return False
         return True
 
     def on_bus_message(self, _bus, msg):
@@ -421,12 +554,21 @@ class SmartPlayer:
             err, debug = msg.parse_error()
             text = f"{err.message}" if err else "unknown error"
             low = text.lower()
-            if "window" in low and "clos" in low:
+            closed = (
+                ("window" in low and "clos" in low)
+                or "quit requested" in low
+                or "output window" in low
+            )
+            self.closing = True
+            if closed:
+                # Exit status 42 tells the Rust core that the user closed the
+                # video window and that the whole sink should stop cleanly.
                 print("window was closed", file=sys.stderr, flush=True)
+                self.quit_code = 42
             else:
                 detail = f" ({debug})" if debug else ""
                 print(f"ERROR: {text}{detail}", file=sys.stderr, flush=True)
-            self.quit_code = 1
+                self.quit_code = 1
             self.loop.quit()
         elif mtype == Gst.MessageType.EOS:
             self.quit_code = 0
@@ -454,6 +596,7 @@ class SmartPlayer:
         return self.quit_code
 
     def shutdown(self):
+        self.closing = True
         self.pipeline.set_state(Gst.State.NULL)
         self.loop.quit()
         return False

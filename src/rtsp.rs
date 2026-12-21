@@ -797,16 +797,16 @@ fn build_player_command(
     // the jitter buffer instead of adding a fixed 100 ms on top.
     let ts_latency = (tuning.latency_ms / 2).clamp(10, 200);
     let helper = player_helper_path();
-    // glimagesink scales properly whenever the window is resized (xvimagesink
-    // under Xfce can leave a tiny video after a resize).  The helper script
-    // also crops black pillarbox/letterbox borders added by some phones and
-    // fits the window to the phone orientation, so the picture fills the
-    // window in both portrait and landscape.
+    // ximagesink handles X11 resizes without the GL viewport/lens artifacts
+    // glimagesink showed with radeonsi under Xfce.  The helper script crops
+    // black pillarbox/letterbox borders added by some phones and fits the
+    // window to the phone orientation, so the picture fills the window in both
+    // portrait and landscape.
     let video_elements = if helper.is_some() {
         format!(
             "avdec_h264 ! {raw_queue} ! videoconvert ! video/x-raw,format=I420 \
              ! videocrop name=smartcrop left=0 right=0 top=0 bottom=0 \
-             ! {raw_queue} ! glimagesink name=smartsink force-aspect-ratio=true {sync}"
+             ! videoconvert ! ximagesink name=smartsink force-aspect-ratio=true {sync}"
         )
     } else {
         format!("avdec_h264 ! {raw_queue} ! videoconvert ! autovideosink {sync}")
@@ -952,6 +952,7 @@ impl Player {
             crate::net::die_with_parent(&mut cmd);
             let window_closed = Arc::new(AtomicBool::new(false));
             let window_closed_reader = Arc::clone(&window_closed);
+            let mut user_closed = false;
             let mut idr_requested = false;
             let cmdline = cmd
                 .get_args()
@@ -994,7 +995,11 @@ impl Player {
                     let reader = io::BufReader::new(stderr);
                     for line in reader.lines().map_while(Result::ok) {
                         let line = line.trim();
-                        if line.contains("window was closed") {
+                        let low = line.to_lowercase();
+                        if low.contains("window was closed")
+                            || low.contains("quit requested")
+                            || (low.contains("window") && low.contains("closed"))
+                        {
                             window_closed_reader.store(true, Ordering::SeqCst);
                         }
                         if !line.is_empty() {
@@ -1011,7 +1016,13 @@ impl Player {
                 }
                 match child.try_wait() {
                     Ok(Some(status)) => {
-                        if !stop_thread.load(Ordering::SeqCst) {
+                        // Exit code 42 is the helper telling us the user
+                        // closed the video window.  The stderr marker also
+                        // covers a race where it is read after process exit.
+                        if window_closed.load(Ordering::SeqCst) || status.code() == Some(42) {
+                            user_closed = true;
+                            logln!("[gst] video window closed by user");
+                        } else if !stop_thread.load(Ordering::SeqCst) {
                             elogln!("[gst] player exited unexpectedly: {status}");
                         }
                         break;
@@ -1033,7 +1044,12 @@ impl Player {
                     }
                 }
             }
-            if stop_thread.load(Ordering::SeqCst) || window_closed.load(Ordering::SeqCst) {
+            if stop_thread.load(Ordering::SeqCst) {
+                break;
+            }
+            if user_closed || window_closed.load(Ordering::SeqCst) {
+                logln!("[gst] stopping sink because the video window was closed");
+                crate::request_stop();
                 break;
             }
             if spawned_at.elapsed() > Duration::from_secs(10) {

@@ -94,8 +94,12 @@ extern "C" {
     fn geteuid() -> u32;
 }
 
-extern "C" fn on_signal(_sig: i32) {
+pub(crate) fn request_stop() {
     STOP.store(true, Ordering::SeqCst);
+}
+
+extern "C" fn on_signal(_sig: i32) {
+    request_stop();
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

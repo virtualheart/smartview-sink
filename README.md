@@ -26,7 +26,7 @@ sudo apt install -y wpasupplicant iw iproute2 dnsmasq-base dhcpcd-base sudo
 **GStreamer playback (H.264 video + AAC audio) and smart window helper:**
 
 ```bash
-sudo apt install -y gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-libav gstreamer1.0-x gstreamer1.0-gl python3 python3-gi
+sudo apt install -y gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good gstreamer1.0-plugins-bad gstreamer1.0-libav gstreamer1.0-x python3 python3-gi
 ```
 
 What each GStreamer package provides in this pipeline:
@@ -35,8 +35,7 @@ What each GStreamer package provides in this pipeline:
 - `gstreamer1.0-plugins-good` — `udpsrc`, `rtpjitterbuffer`, `rtpmp2tdepay`, `aacparse`, `autoaudiosink`, `pulsesink`
 - `gstreamer1.0-plugins-bad` — `tsdemux`, `h264parse`
 - `gstreamer1.0-libav` — `avdec_h264`, `avdec_aac`
-- `gstreamer1.0-x` — `ximagesink` fallback
-- `gstreamer1.0-gl` — `glimagesink` (scales correctly on window resize, preserves aspect ratio)
+- `gstreamer1.0-x` — `ximagesink` (video output; scales correctly on window resize, preserves aspect ratio)
 - `python3` + `python3-gi` — `scripts/gst-smart-player.py` helper used by the core to crop black letterbox/pillarbox borders and auto-fit the window when the phone rotates
 
 **Optional debug capture (`--debug`, writes `.pcap`):**
