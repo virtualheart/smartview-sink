@@ -1,0 +1,1005 @@
+//! Minimal Wi-Fi Display (Miracast) RTSP sink plus GStreamer RTP/MPEG-TS player.
+//!
+//! The phone (WFD source) opens TCP port 7236 and drives the WFD RTSP
+//! handshake.  WFD is bidirectional on that single TCP connection: after the
+//! source's SET_PARAMETER(trigger SETUP), the sink sends SETUP and PLAY back to
+//! the source over the same connection, telling the source where to send RTP.
+//! We use UDP port 7236 for the RTP/MPEG-TS stream and hand it to
+//! `gst-launch-1.0`.
+
+use std::collections::HashMap;
+use std::env;
+use std::io::{self, Read, Write};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
+use std::os::unix::fs::MetadataExt;
+use std::os::unix::process::CommandExt;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+const WFD_VIDEO_FORMATS: &str =
+    "00 00 03 10 0001ffff 1fffffff 00001fff 00 0000 0000 10 none none";
+const WFD_AUDIO_CODECS: &str = "AAC 00000007 00";
+
+pub struct RtspSink {
+    stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl RtspSink {
+    /// Connect to the WFD source's RTSP server (the source listens on TCP
+    /// 7236; the sink is the TCP client) and retry until the phone accepts.
+    pub fn start(peer_ip: &str, port: u16) -> Result<Self, String> {
+        let addr: SocketAddr = (peer_ip, port)
+            .to_socket_addrs()
+            .map_err(|e| format!("cannot resolve {peer_ip}:{port}: {e}"))?
+            .next()
+            .ok_or_else(|| format!("no address for {peer_ip}:{port}"))?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_thread = Arc::clone(&stop);
+        logln!("[rtsp] sink will connect to phone RTSP at {addr} (RTP/UDP {port})");
+        let handle = thread::spawn(move || connect_loop(addr, stop_thread, port));
+        Ok(Self {
+            stop,
+            handle: Some(handle),
+        })
+    }
+}
+
+impl Drop for RtspSink {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn connect_loop(addr: SocketAddr, stop: Arc<AtomicBool>, port: u16) {
+    let mut failures: u32 = 0;
+    let mut last_log: Option<std::time::Instant> = None;
+    while !stop.load(Ordering::SeqCst) {
+        match TcpStream::connect_timeout(&addr, Duration::from_millis(800)) {
+            Ok(stream) => {
+                let _ = stream.set_nodelay(true);
+                if failures > 0 {
+                    logln!("[rtsp] connected to {addr} after {failures} failed attempt(s)");
+                } else {
+                    logln!("[rtsp] connected to {addr}");
+                }
+                failures = 0;
+                last_log = None;
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                let _ = stream.set_nodelay(true);
+                serve_connection(stream, &stop, port);
+                logln!("[rtsp] connection closed");
+                if !stop.load(Ordering::SeqCst) {
+                    thread::sleep(Duration::from_millis(500));
+                }
+            }
+            Err(e) => {
+                failures += 1;
+                let now = std::time::Instant::now();
+                let due = last_log.map_or(true, |t| {
+                    now.duration_since(t) >= Duration::from_secs(5)
+                });
+                if due {
+                    logln!(
+                        "[rtsp] connect to {addr} failed ({e}); retrying ({failures} attempts so far)"
+                    );
+                    last_log = Some(now);
+                }
+                thread::sleep(Duration::from_millis(300));
+            }
+        }
+    }
+}
+
+struct RtspMessage {
+    start_line: String,
+    headers: Vec<(String, String)>,
+    body: String,
+}
+
+impl RtspMessage {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+
+    fn is_response(&self) -> bool {
+        self.start_line.starts_with("RTSP/")
+    }
+
+    fn cseq(&self) -> Option<u32> {
+        self.header("cseq")?.trim().parse().ok()
+    }
+}
+
+/// Extract one complete RTSP message from the front of `buf`, if available.
+fn parse_message(buf: &mut Vec<u8>) -> Option<RtspMessage> {
+    let (header_end, sep_len) = find_header_end(buf)?;
+    let header_bytes = &buf[..header_end];
+    let header_text = String::from_utf8_lossy(header_bytes);
+    let mut lines = header_text.split("\r\n").flat_map(|l| l.split('\n'));
+    let start_line = lines.next()?.trim().to_string();
+    if start_line.is_empty() {
+        // Discard leading blank line and retry next call.
+        buf.drain(..header_end + sep_len);
+        return None;
+    }
+
+    let mut headers = Vec::new();
+    let mut content_length: usize = 0;
+    for line in lines {
+        let line = line.trim_end_matches('\r');
+        if line.is_empty() {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            let key = k.trim().to_string();
+            let value = v.trim().to_string();
+            if key.eq_ignore_ascii_case("content-length") {
+                content_length = value.parse().unwrap_or(0);
+            }
+            headers.push((key, value));
+        }
+    }
+
+    let total = header_end + sep_len + content_length;
+    if buf.len() < total {
+        return None;
+    }
+    let body = String::from_utf8_lossy(&buf[header_end + sep_len..total]).into_owned();
+    buf.drain(..total);
+    Some(RtspMessage {
+        start_line,
+        headers,
+        body,
+    })
+}
+
+fn find_header_end(buf: &[u8]) -> Option<(usize, usize)> {
+    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+        return Some((pos, 4));
+    }
+    buf.windows(2)
+        .position(|w| w == b"\n\n")
+        .map(|pos| (pos, 2))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pending {
+    Options,
+    Setup,
+    Play,
+}
+
+struct ConnState {
+    next_cseq: u32,
+    pending: HashMap<u32, Pending>,
+    session: Option<String>,
+    url: Option<String>,
+    rtp_port: u16,
+    player: Option<Player>,
+    sent_sink_options: bool,
+    closing: bool,
+}
+
+impl ConnState {
+    fn new(rtp_port: u16) -> Self {
+        Self {
+            next_cseq: 1,
+            pending: HashMap::new(),
+            session: None,
+            url: None,
+            rtp_port,
+            player: None,
+            sent_sink_options: false,
+            closing: false,
+        }
+    }
+
+    fn start_player(&mut self) {
+        if self.player.is_some() {
+            return;
+        }
+        match Player::start(self.rtp_port) {
+            Ok(player) => {
+                logln!("[gst] player starting on UDP/RTP port {}", self.rtp_port);
+                self.player = Some(player);
+            }
+            Err(e) => elogln!("[gst] failed to start player: {e}"),
+        }
+    }
+
+    fn stop_player(&mut self) {
+        if let Some(player) = self.player.take() {
+            player.stop();
+        }
+    }
+}
+
+fn serve_connection(mut stream: TcpStream, stop: &AtomicBool, port: u16) {
+    let mut state = ConnState::new(port);
+    let mut buf: Vec<u8> = Vec::new();
+    let mut tmp = [0u8; 4096];
+
+    while !stop.load(Ordering::SeqCst) && !state.closing {
+        while let Some(msg) = parse_message(&mut buf) {
+            if let Err(e) = handle_message(&mut stream, &mut state, msg) {
+                elogln!("[rtsp] handling message failed: {e}");
+                state.closing = true;
+                break;
+            }
+        }
+        if state.closing {
+            break;
+        }
+        match stream.read(&mut tmp) {
+            Ok(0) => break,
+            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                        | io::ErrorKind::Interrupted
+                ) =>
+            {
+                continue;
+            }
+            Err(e) => {
+                elogln!("[rtsp] read error: {e}");
+                break;
+            }
+        }
+    }
+    state.stop_player();
+}
+
+fn handle_message(
+    stream: &mut TcpStream,
+    state: &mut ConnState,
+    msg: RtspMessage,
+) -> io::Result<()> {
+    if msg.is_response() {
+        handle_response(stream, state, &msg)
+    } else {
+        handle_request(stream, state, &msg)
+    }
+}
+
+fn handle_request(
+    stream: &mut TcpStream,
+    state: &mut ConnState,
+    msg: &RtspMessage,
+) -> io::Result<()> {
+    let mut parts = msg.start_line.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let uri = parts.next().unwrap_or("*");
+    let cseq = msg.cseq().unwrap_or(0);
+    logln!("[rtsp] <- {method} {uri} (CSeq {cseq})");
+    if !msg.body.is_empty() {
+        for line in msg.body.lines() {
+            let line = line.trim();
+            if !line.is_empty() {
+                logln!("[rtsp]    {line}");
+            }
+        }
+    }
+
+    match method {
+        "OPTIONS" => {
+            send_reply(
+                stream,
+                cseq,
+                200,
+                "OK",
+                &[("Public", "org.wfa.wfd1.0, GET_PARAMETER, SET_PARAMETER")],
+                None,
+                "",
+            )?;
+            if !state.sent_sink_options {
+                state.sent_sink_options = true;
+                let our_cseq = state.next_cseq;
+                state.next_cseq += 1;
+                state.pending.insert(our_cseq, Pending::Options);
+                let req = format!(
+                    "OPTIONS * RTSP/1.0\r\nCSeq: {our_cseq}\r\nRequire: org.wfa.wfd1.0\r\n\r\n"
+                );
+                stream.write_all(req.as_bytes())?;
+                logln!("[rtsp] -> OPTIONS * (CSeq {our_cseq})");
+            }
+        }
+        "GET_PARAMETER" => {
+            let mut body = String::new();
+            for line in msg.body.lines() {
+                let key = line.split(':').next().unwrap_or("").trim();
+                if key.is_empty() {
+                    continue;
+                }
+                if let Some(value) = parameter_value(key, state.rtp_port) {
+                    body.push_str(&format!("{key}: {value}\r\n"));
+                }
+            }
+            let extra: &[(&str, &str)] = if body.is_empty() {
+                &[]
+            } else {
+                &[("Content-Type", "text/parameters")]
+            };
+            send_reply(stream, cseq, 200, "OK", extra, None, &body)?;
+        }
+        "SET_PARAMETER" => {
+            let mut trigger: Option<String> = None;
+            for line in msg.body.lines() {
+                let Some((key, value)) = line.split_once(':') else {
+                    continue;
+                };
+                let key_l = key.trim().to_ascii_lowercase();
+                let value = value.trim();
+                match key_l.as_str() {
+                    "wfd_presentation_url" => {
+                        if let Some(first) = value.split_whitespace().next() {
+                            if !first.is_empty() && first != "none" {
+                                state.url = Some(first.to_string());
+                            }
+                        }
+                    }
+                    "wfd_trigger_method" => {
+                        trigger = Some(value.to_string());
+                    }
+                    "wfd_client_rtp_ports" => {
+                        // RTP/AVP/UDP;unicast <port> 0 mode=play
+                        if let Some(port) = value
+                            .split_whitespace()
+                            .nth(1)
+                            .and_then(|p| p.parse::<u16>().ok())
+                        {
+                            if port != 0 && port != state.rtp_port {
+                                logln!("[rtsp] source selected RTP port {port}");
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            send_reply(stream, cseq, 200, "OK", &[], None, "")?;
+
+            if let Some(trigger) = trigger {
+                let trigger_u = trigger.to_ascii_uppercase();
+                logln!("[rtsp] trigger method: {trigger_u}");
+                match trigger_u.as_str() {
+                    "SETUP" => {
+                        let url = state.url.clone().unwrap_or_else(|| {
+                            "rtsp://localhost/wfd1.0/streamid=0".to_string()
+                        });
+                        state.start_player();
+                        let our_cseq = state.next_cseq;
+                        state.next_cseq += 1;
+                        state.pending.insert(our_cseq, Pending::Setup);
+                        let req = format!(
+                            "SETUP {url} RTSP/1.0\r\nCSeq: {our_cseq}\r\nTransport: RTP/AVP/UDP;unicast;client_port={}\r\n\r\n",
+                            state.rtp_port
+                        );
+                        stream.write_all(req.as_bytes())?;
+                        logln!("[rtsp] -> SETUP {url} (CSeq {our_cseq}, client_port={})", state.rtp_port);
+                    }
+                    "TEARDOWN" => {
+                        state.stop_player();
+                        state.closing = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        "SETUP" => {
+            // Source-initiated SETUP variant: answer with a session and PLAY.
+            let session = state
+                .session
+                .clone()
+                .unwrap_or_else(|| "12345678".to_string());
+            state.session = Some(session.clone());
+            let transport = msg
+                .header("transport")
+                .unwrap_or("RTP/AVP/UDP;unicast;client_port=19000");
+            state.start_player();
+            send_reply(
+                stream,
+                cseq,
+                200,
+                "OK",
+                &[
+                    ("Session", &session),
+                    ("Transport", transport),
+                ],
+                None,
+                "",
+            )?;
+            let url = state
+                .url
+                .clone()
+                .unwrap_or_else(|| uri.to_string());
+            send_play(stream, state, &url)?;
+        }
+        "PLAY" => {
+            let session = state.session.clone().unwrap_or_else(|| "12345678".to_string());
+            state.session = Some(session.clone());
+            state.start_player();
+            send_reply(
+                stream,
+                cseq,
+                200,
+                "OK",
+                &[("Session", &session)],
+                None,
+                "",
+            )?;
+        }
+        "PAUSE" => {
+            send_reply(stream, cseq, 200, "OK", &[], None, "")?;
+        }
+        "TEARDOWN" => {
+            send_reply(stream, cseq, 200, "OK", &[], None, "")?;
+            state.stop_player();
+            state.closing = true;
+        }
+        _ => {
+            send_reply(
+                stream,
+                cseq,
+                501,
+                "Not Implemented",
+                &[("Public", "org.wfa.wfd1.0, GET_PARAMETER, SET_PARAMETER")],
+                None,
+                "",
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn handle_response(
+    stream: &mut TcpStream,
+    state: &mut ConnState,
+    msg: &RtspMessage,
+) -> io::Result<()> {
+    let cseq = msg.cseq().unwrap_or(0);
+    let pending = state.pending.remove(&cseq);
+    logln!("[rtsp] <- {} (CSeq {cseq})", msg.start_line);
+    let ok = msg.start_line.contains(" 200 ");
+    if !ok {
+        elogln!("[rtsp] source rejected request: {}", msg.start_line);
+    }
+
+    match pending {
+        Some(Pending::Options) => {}
+        Some(Pending::Setup) => {
+            if !ok {
+                state.stop_player();
+                state.closing = true;
+                return Ok(());
+            }
+            let session = msg
+                .header("session")
+                .map(|s| s.split(';').next().unwrap_or(s).trim().to_string())
+                .filter(|s| !s.is_empty());
+            if let Some(session) = session {
+                state.session = Some(session);
+            }
+            if let Some(transport) = msg.header("transport") {
+                logln!("[rtsp] source transport: {transport}");
+            }
+            state.start_player();
+            let url = state
+                .url
+                .clone()
+                .unwrap_or_else(|| "rtsp://localhost/wfd1.0/streamid=0".to_string());
+            send_play(stream, state, &url)?;
+        }
+        Some(Pending::Play) => {
+            if ok {
+                logln!(
+                    "[rtsp] PLAY accepted; waiting for RTP/MPEG-TS on UDP port {}",
+                    state.rtp_port
+                );
+            }
+        }
+        None => {
+            // Response to something we did not track (e.g. repeated OPTIONS).
+        }
+    }
+    Ok(())
+}
+
+fn send_play(stream: &mut TcpStream, state: &mut ConnState, url: &str) -> io::Result<()> {
+    let our_cseq = state.next_cseq;
+    state.next_cseq += 1;
+    state.pending.insert(our_cseq, Pending::Play);
+    let mut req = format!("PLAY {url} RTSP/1.0\r\nCSeq: {our_cseq}\r\n");
+    if let Some(session) = &state.session {
+        req.push_str(&format!("Session: {session}\r\n"));
+    }
+    req.push_str("\r\n");
+    stream.write_all(req.as_bytes())?;
+    logln!("[rtsp] -> PLAY {url} (CSeq {our_cseq})");
+    Ok(())
+}
+
+fn send_reply(
+    stream: &mut TcpStream,
+    cseq: u32,
+    code: u16,
+    reason: &str,
+    headers: &[(&str, &str)],
+    ctype: Option<(&str, &str)>,
+    body: &str,
+) -> io::Result<()> {
+    let mut out = format!("RTSP/1.0 {code} {reason}\r\nCSeq: {cseq}\r\n");
+    for (k, v) in headers {
+        out.push_str(&format!("{k}: {v}\r\n"));
+    }
+    if let Some((k, v)) = ctype {
+        out.push_str(&format!("{k}: {v}\r\n"));
+    }
+    out.push_str(&format!("Content-Length: {}\r\n\r\n", body.len()));
+    out.push_str(body);
+    stream.write_all(out.as_bytes())?;
+    stream.flush()
+}
+
+fn parameter_value(key: &str, rtp_port: u16) -> Option<String> {
+    let value = match key.to_ascii_lowercase().as_str() {
+        "wfd_video_formats" => WFD_VIDEO_FORMATS.to_string(),
+        "wfd_audio_codecs" | "wfd_audio_formats" => WFD_AUDIO_CODECS.to_string(),
+        "wfd_client_rtp_ports" => {
+            format!("RTP/AVP/UDP;unicast {rtp_port} 0 mode=play")
+        }
+        "wfd_content_protection" => "none".to_string(),
+        "wfd_coupled_sink" => "none".to_string(),
+        "wfd_uibc_capability" => "none".to_string(),
+        "wfd_i2c" => "none".to_string(),
+        "wfd_standby_resume_capability" => "none".to_string(),
+        "wfd_display_edid" => "none".to_string(),
+        _ => return None,
+    };
+    Some(value)
+}
+
+struct Player {
+    stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+/// Inspect the first RTP/MPEG-TS datagrams on `port` to learn the elementary
+/// stream PIDs from PAT/PMT.  Wi-Fi Display carries both H.264 video and AAC
+/// audio inside the same MPEG-TS stream, and `tsdemux` only exposes its
+/// sometimes-pads under names derived from the PIDs, so we need the PIDs
+/// before we can write a gst-launch pipeline that links both branches.
+fn sniff_program_pids(port: u16, stop: &AtomicBool) -> (Option<u16>, Option<u16>) {
+    let sock = match UdpSocket::bind(("0.0.0.0", port)) {
+        Ok(s) => s,
+        Err(e) => {
+            elogln!("[gst] PID sniffer could not bind UDP port {port}: {e}");
+            return (None, None);
+        }
+    };
+    let _ = sock.set_read_timeout(Some(Duration::from_millis(120)));
+    let mut first_seen: Option<Instant> = None;
+    let mut pmt_pid: Option<u16> = None;
+    let mut video: Option<u16> = None;
+    let mut audio: Option<u16> = None;
+    let mut buf = [0u8; 2048];
+    while !stop.load(Ordering::SeqCst) {
+        if video.is_some() && audio.is_some() {
+            break;
+        }
+        // The phone may complete RTSP PLAY without sending any RTP until the
+        // user actually starts a video (e.g. casting from Samsung Gallery).
+        // Keep waiting for the first packet for as long as the session is
+        // alive; once packets flow, give PAT/PMT a short while to expose both
+        // stream PIDs.
+        if let Some(t0) = first_seen {
+            if t0.elapsed() > Duration::from_millis(1500) {
+                break;
+            }
+        }
+        let n = match sock.recv(&mut buf) {
+            Ok(n) => n,
+            Err(_) => continue,
+        };
+        if first_seen.is_none() {
+            first_seen = Some(Instant::now());
+        }
+        let packet = &buf[..n];
+        // Strip the RTP header (12 bytes + 4 per CSRC).  Raw TS over UDP has
+        // no header and starts directly with the 0x47 sync byte.
+        let rtp_hdr = if packet.len() >= 12 && (packet[0] >> 6) == 2 {
+            12 + 4 * usize::from(packet[0] & 0x0f)
+        } else {
+            0
+        };
+        if rtp_hdr >= packet.len() {
+            continue;
+        }
+        let payload = &packet[rtp_hdr..];
+        // Collect PSI sections from TS packets.
+        let mut off = 0usize;
+        while off + 188 <= payload.len() {
+            let ts = &payload[off..off + 188];
+            off += 188;
+            if ts[0] != 0x47 {
+                continue;
+            }
+            let pid = (u16::from(ts[1] & 0x1f) << 8) | u16::from(ts[2]);
+            let pusi = ts[1] & 0x40 != 0;
+            let afc = (ts[3] >> 4) & 0x03;
+            let mut p = 4usize;
+            if afc & 0x02 != 0 {
+                if p >= 188 {
+                    continue;
+                }
+                p += 1 + usize::from(ts[p]);
+            }
+            if afc & 0x01 == 0 || p >= 188 {
+                continue;
+            }
+            let data = &ts[p..188];
+            if pid == 0 && pusi && data.len() > 8 && data[0] == 0 {
+                let ptr = usize::from(data[0]);
+                let sec = &data[1 + ptr..];
+                if sec.len() < 12 || sec[0] != 0x00 {
+                    continue;
+                }
+                let sec_len = (usize::from(sec[1] & 0x0f) << 8) | usize::from(sec[2]);
+                let end = (3 + sec_len).saturating_sub(4).min(sec.len());
+                let mut i = 8usize;
+                while i + 4 <= end {
+                    let prog = (u16::from(sec[i]) << 8) | u16::from(sec[i + 1]);
+                    let mpid = (u16::from(sec[i + 2] & 0x1f) << 8) | u16::from(sec[i + 3]);
+                    if prog != 0 {
+                        pmt_pid = Some(mpid);
+                        break;
+                    }
+                    i += 4;
+                }
+            } else if Some(pid) == pmt_pid && pusi && !data.is_empty() {
+                let ptr = usize::from(data[0]);
+                let sec = &data[1 + ptr..];
+                if sec.len() < 16 || sec[0] != 0x02 {
+                    continue;
+                }
+                let sec_len = (usize::from(sec[1] & 0x0f) << 8) | usize::from(sec[2]);
+                let end = (3 + sec_len).saturating_sub(4).min(sec.len());
+                let prog_info_len =
+                    (usize::from(sec[10] & 0x0f) << 8) | usize::from(sec[11]);
+                let mut i = 12 + prog_info_len;
+                while i + 5 <= end {
+                    let stream_type = sec[i];
+                    let epid = (u16::from(sec[i + 1] & 0x1f) << 8) | u16::from(sec[i + 2]);
+                    let es_len = (usize::from(sec[i + 3] & 0x0f) << 8) | usize::from(sec[i + 4]);
+                    match stream_type {
+                        0x1b | 0x24 => video = Some(epid),
+                        0x0f | 0x11 => audio = Some(epid),
+                        _ => {}
+                    }
+                    i += 5 + es_len;
+                }
+            }
+        }
+    }
+    (video, audio)
+}
+
+fn build_player_command(
+    port: u16,
+    video_pid: Option<u16>,
+    audio_pid: Option<u16>,
+) -> Command {
+    let caps = "application/x-rtp,media=(string)video,clock-rate=(int)90000,encoding-name=(string)MP2T,payload=(int)33";
+    let mut cmd = Command::new("gst-launch-1.0");
+    cmd.arg("-q")
+        .arg("udpsrc")
+        .arg(format!("port={port}"))
+        .arg(format!("caps={caps}"))
+        .arg("!")
+        .arg("rtpjitterbuffer")
+        .arg("latency=400")
+        .arg("!")
+        .arg("rtpmp2tdepay")
+        .arg("!");
+    match (video_pid, audio_pid) {
+        (Some(v), Some(a)) => {
+            let vpad = format!("demux.video_0_{v:x}");
+            let apad = format!("demux.audio_0_{a:x}");
+            for arg in [
+                "tsdemux".to_string(),
+                "name=demux".to_string(),
+                vpad,
+                "!".to_string(),
+                "queue".to_string(),
+                "max-size-buffers=0".to_string(),
+                "max-size-bytes=0".to_string(),
+                "max-size-time=500000000".to_string(),
+                "!".to_string(),
+                "h264parse".to_string(),
+                "!".to_string(),
+                "avdec_h264".to_string(),
+                "!".to_string(),
+                "videoconvert".to_string(),
+                "!".to_string(),
+                "autovideosink".to_string(),
+                "sync=false".to_string(),
+                apad,
+                "!".to_string(),
+                "queue".to_string(),
+                "max-size-buffers=0".to_string(),
+                "max-size-bytes=0".to_string(),
+                "max-size-time=500000000".to_string(),
+                "!".to_string(),
+                "aacparse".to_string(),
+                "!".to_string(),
+                "avdec_aac".to_string(),
+                "!".to_string(),
+                "audioconvert".to_string(),
+                "!".to_string(),
+                "audioresample".to_string(),
+                "!".to_string(),
+                "autoaudiosink".to_string(),
+                "sync=false".to_string(),
+            ] {
+                cmd.arg(arg);
+            }
+        }
+        _ => {
+            // Fallback: video only, the original single-branch chain.
+            for arg in [
+                "tsdemux",
+                "!",
+                "h264parse",
+                "!",
+                "avdec_h264",
+                "!",
+                "videoconvert",
+                "!",
+                "autovideosink",
+                "sync=false",
+            ] {
+                cmd.arg(arg);
+            }
+        }
+    }
+    // When the sink runs under sudo, make sure GStreamer can open the
+    // desktop user's X display so the video window appears automatically.
+    let display = env::var("SMARTVIEW_DISPLAY").ok().filter(|v| !v.is_empty());
+    match display {
+        Some(display) => {
+            cmd.env("DISPLAY", display);
+        }
+        None if env::var("DISPLAY").map_or(true, |v| v.is_empty()) => {
+            cmd.env("DISPLAY", ":0.0");
+        }
+        None => {}
+    }
+    let xauth = env::var("SMARTVIEW_XAUTHORITY").ok().filter(|v| !v.is_empty());
+    match xauth {
+        Some(xauth) => {
+            cmd.env("XAUTHORITY", xauth);
+        }
+        None if Path::new("/home/smk/.Xauthority").exists() => {
+            cmd.env("XAUTHORITY", "/home/smk/.Xauthority");
+        }
+        None => {}
+    }
+    // Same for audio: root does not know the desktop user's PipeWire/Pulse
+    // runtime directory.
+    let pulse = env::var("SMARTVIEW_PULSE_SERVER").ok().filter(|v| !v.is_empty());
+    match pulse {
+        Some(server) => {
+            cmd.env("PULSE_SERVER", server);
+        }
+        None if Path::new("/run/user/1000/pulse/native").exists() => {
+            cmd.env("PULSE_SERVER", "unix:/run/user/1000/pulse/native");
+            cmd.env("XDG_RUNTIME_DIR", "/run/user/1000");
+            if Path::new("/home/smk/.config/pulse/cookie").exists() {
+                cmd.env("PULSE_COOKIE", "/home/smk/.config/pulse/cookie");
+            }
+        }
+        None => {}
+    }
+    cmd.env_remove("WAYLAND_DISPLAY");
+
+    // Run GStreamer as the desktop user instead of root.  Under sudo, root's
+    // X/PipeWire access is fragile (the audio sink can stall while connecting
+    // to the user's session bus, which keeps the whole pipeline from reaching
+    // PLAYING so no video window ever appears).  Dropping to the desktop
+    // user's uid/gid gives GStreamer exactly the environment it has when run
+    // normally from the XFCE session.
+    let self_uid = std::fs::metadata("/proc/self").map(|m| m.uid()).unwrap_or(0);
+    if self_uid == 0 {
+        let target_uid = env::var("SUDO_UID")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+            .filter(|&v| v != 0)
+            .or_else(|| {
+                std::fs::metadata("/home/smk")
+                    .ok()
+                    .map(|m| m.uid())
+                    .filter(|&v| v != 0)
+            });
+        if let Some(uid) = target_uid {
+            let meta = std::fs::metadata("/home/smk").ok();
+            let gid = env::var("SUDO_GID")
+                .ok()
+                .and_then(|v| v.parse::<u32>().ok())
+                .filter(|&v| v != 0)
+                .or_else(|| meta.as_ref().map(|m| m.gid()))
+                .unwrap_or(uid);
+            cmd.uid(uid);
+            cmd.gid(gid);
+            let home = meta
+                .as_ref()
+                .and_then(|_| Some("/home/smk"))
+                .unwrap_or("/tmp");
+            cmd.env("HOME", home);
+            cmd.env("USER", "smk");
+            cmd.env("LOGNAME", "smk");
+            cmd.env("XDG_RUNTIME_DIR", format!("/run/user/{uid}"));
+            cmd.env(
+                "DBUS_SESSION_BUS_ADDRESS",
+                format!("unix:path=/run/user/{uid}/bus"),
+            );
+        }
+    }
+    cmd
+}
+
+impl Player {
+    fn start(port: u16) -> Result<Self, String> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_thread = Arc::clone(&stop);
+        let handle = thread::spawn(move || {
+            let (video_pid, audio_pid) = sniff_program_pids(port, &stop_thread);
+            if stop_thread.load(Ordering::SeqCst) {
+                return;
+            }
+            match (video_pid, audio_pid) {
+                (Some(v), Some(a)) => {
+                    logln!("[gst] stream PIDs: video=0x{v:x} audio=0x{a:x}; starting player")
+                }
+                (Some(v), None) => logln!(
+                    "[gst] stream PID: video=0x{v:x} (no audio PID found); starting video-only player"
+                ),
+                _ => logln!("[gst] could not read PAT/PMT; starting video-only player"),
+            }
+            let mut cmd = build_player_command(port, video_pid, audio_pid);
+            let cmdline = cmd
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join(" ");
+            logln!("[gst] running: gst-launch-1.0 {cmdline}");
+            let mut child = match cmd
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+            {
+                Ok(child) => child,
+                Err(e) => {
+                    elogln!("[gst] failed to run gst-launch-1.0: {e}");
+                    return;
+                }
+            };
+            let pid = child.id();
+            let proc_info = |pid: u32| -> String {
+                let status = std::fs::read_to_string(format!("/proc/{pid}/status"))
+                    .unwrap_or_default();
+                let keep: Vec<&str> = status
+                    .lines()
+                    .filter(|l| {
+                        l.starts_with("State:")
+                            || l.starts_with("Uid:")
+                            || l.starts_with("Gid:")
+                    })
+                    .collect();
+                keep.join(" | ")
+            };
+            logln!("[gst] spawned pid {pid}: {}", proc_info(pid));
+            let spawned_at = Instant::now();
+            let mut checked = false;
+            if let Some(stderr) = child.stderr.take() {
+                thread::spawn(move || {
+                    use std::io::BufRead;
+                    let reader = io::BufReader::new(stderr);
+                    for line in reader.lines().map_while(Result::ok) {
+                        let line = line.trim();
+                        if !line.is_empty() {
+                            logln!("[gst] {line}");
+                        }
+                    }
+                });
+            }
+            loop {
+                if stop_thread.load(Ordering::SeqCst) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
+                match child.try_wait() {
+                    Ok(Some(status)) => {
+                        if !stop_thread.load(Ordering::SeqCst) {
+                            elogln!("[gst] player exited unexpectedly: {status}");
+                        }
+                        break;
+                    }
+                    Err(e) => {
+                        elogln!("[gst] waiting for player failed: {e}");
+                        break;
+                    }
+                    Ok(None) => {
+                        if !checked && spawned_at.elapsed() >= Duration::from_secs(2) {
+                            checked = true;
+                            logln!("[gst] pid {pid} still running after 2s: {}", proc_info(pid));
+                        }
+                        thread::sleep(Duration::from_millis(80));
+                    }
+                }
+            }
+        });
+        Ok(Self {
+            stop,
+            handle: Some(handle),
+        })
+    }
+
+    fn stop(mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_request_with_body() {
+        let raw = b"SET_PARAMETER rtsp://localhost/wfd1.0 RTSP/1.0\r\nCSeq: 5\r\nContent-Length: 18\r\n\r\nwfd_trigger_method";
+        let mut buf = raw.to_vec();
+        let msg = parse_message(&mut buf).unwrap();
+        assert!(!msg.is_response());
+        assert_eq!(msg.cseq(), Some(5));
+        assert_eq!(msg.body, "wfd_trigger_method");
+        assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn parses_two_messages() {
+        let raw = b"OPTIONS * RTSP/1.0\r\nCSeq: 0\r\n\r\nRTSP/1.0 200 OK\r\nCSeq: 1\r\nContent-Length: 0\r\n\r\n";
+        let mut buf = raw.to_vec();
+        let a = parse_message(&mut buf).unwrap();
+        let b = parse_message(&mut buf).unwrap();
+        assert_eq!(a.start_line, "OPTIONS * RTSP/1.0");
+        assert!(b.is_response());
+        assert_eq!(b.cseq(), Some(1));
+    }
+
+    #[test]
+    fn reports_sink_capabilities() {
+        assert!(parameter_value("wfd_video_formats", 7236).unwrap().starts_with("00 00"));
+        assert_eq!(
+            parameter_value("wfd_client_rtp_ports", 7236).unwrap(),
+            "RTP/AVP/UDP;unicast 7236 0 mode=play"
+        );
+    }
+}

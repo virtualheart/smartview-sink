@@ -1,0 +1,12 @@
+[package]
+name = "smartview-sink"
+version = "0.1.0"
+edition = "2021"
+description = "Minimal Miracast / Samsung Smart View sink for Linux (Milestone 1: Wi-Fi Direct + DHCP)"
+
+[dependencies]
+
+[profile.release]
+opt-level = 2
+lto = true
+strip = true

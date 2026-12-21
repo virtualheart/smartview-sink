@@ -1,0 +1,8 @@
+/target/
+/temp/
+/org_src/
+/out*.txt
+/out*.pcap
+/out*.capture.log
+/Screenshot*.png
+*.zip
