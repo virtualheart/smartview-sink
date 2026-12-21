@@ -1,0 +1,32 @@
+# smartview-sink system dependencies (Debian / Kali apt packages)
+# There are no Rust crate dependencies: Cargo.toml uses std only.
+#
+# Install everything listed below with:
+#   grep -vE '^\s*(#|$)' requirements.txt | xargs sudo apt install -y
+
+# --- Rust core: Wi-Fi Direct, DHCP and RTSP ---
+wpasupplicant
+iw
+iproute2
+dnsmasq-base
+dhcpcd-base
+sudo
+
+# --- GStreamer playback pipeline (H.264 video + AAC audio) ---
+gstreamer1.0-tools
+gstreamer1.0-plugins-base
+gstreamer1.0-plugins-good
+gstreamer1.0-plugins-bad
+gstreamer1.0-libav
+gstreamer1.0-x
+
+# --- Optional: only needed for --debug packet capture ---
+tcpdump
+
+# --- GUI (gui/smartview-sink-gui) ---
+python3
+python3-tk
+
+# --- Build from source ---
+cargo
+rustc

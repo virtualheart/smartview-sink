@@ -7,6 +7,16 @@ Low-memory Rust Miracast / Wi-Fi Direct sink for Android Smart View.
 - `scripts/` — NetworkManager/P2P helper scripts
 - `gui/` — Tkinter desktop front-end (`gui/smartview-sink-gui`)
 
+## Dependencies
+
+System packages (no Rust crates) are listed in `requirements.txt`:
+
+```bash
+grep -vE '^\s*(#|$)' requirements.txt | xargs sudo apt install -y
+```
+
+Core runtime: `wpasupplicant`, `iw`, `iproute2`, `dnsmasq-base`, `dhcpcd-base`, `sudo`, `gstreamer1.0-tools`, `gstreamer1.0-plugins-base`, `gstreamer1.0-plugins-good`, `gstreamer1.0-plugins-bad`, `gstreamer1.0-libav`, `gstreamer1.0-x`. Optional debug capture: `tcpdump`. GUI: `python3`, `python3-tk`.
+
 ## Build
 
 ```bash
