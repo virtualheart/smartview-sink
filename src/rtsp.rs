@@ -47,6 +47,15 @@ pub struct Tuning {
 }
 const WFD_AUDIO_CODECS: &str = "AAC 00000007 00";
 
+/// Set by the player thread when the user closes the video window.  The App
+/// consumes this and tears down only the current cast session, leaving the
+/// sink running and advertising for the next phone connection.
+static SESSION_DISCONNECT: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn take_disconnect_request() -> bool {
+    SESSION_DISCONNECT.swap(false, Ordering::SeqCst)
+}
+
 pub struct RtspSink {
     stop: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
@@ -1053,8 +1062,8 @@ impl Player {
                 break;
             }
             if user_closed || window_closed.load(Ordering::SeqCst) {
-                logln!("[gst] stopping sink because the video window was closed");
-                crate::request_stop();
+                logln!("[gst] video window closed by user; disconnecting current cast session");
+                SESSION_DISCONNECT.store(true, Ordering::SeqCst);
                 break;
             }
             if spawned_at.elapsed() > Duration::from_secs(10) {

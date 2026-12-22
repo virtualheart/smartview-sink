@@ -1276,6 +1276,19 @@ impl App {
     fn tick(&mut self) {
         let now = Instant::now();
 
+        // Closing the video window disconnects only the current cast session.
+        // Keep the process, wpa_supplicant settings and advertising alive so
+        // the next phone connection works without restarting the sink.
+        if rtsp::take_disconnect_request() {
+            if self.phase == Phase::Active && self.group_if.is_some() {
+                logln!(
+                    "[smartview] video window closed; disconnecting cast session and waiting for next connection"
+                );
+                self.teardown_group();
+                self.start_find(true);
+            }
+        }
+
         if let Some(capture) = self.capture.as_mut() {
             capture.check_health();
         }

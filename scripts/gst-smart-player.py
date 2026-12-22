@@ -735,7 +735,8 @@ class SmartPlayer:
             self.closing = True
             if closed:
                 # Exit status 42 tells the Rust core that the user closed the
-                # video window and that the whole sink should stop cleanly.
+                # video window: disconnect the current cast session, but keep
+                # the sink running for the next connection.
                 print("window was closed", file=sys.stderr, flush=True)
                 self.quit_code = 42
             else:

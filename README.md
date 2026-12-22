@@ -80,6 +80,10 @@ or launch the GUI as normal user:
 ./gui/smartview-sink-gui
 ```
 
+Closing the video playback window disconnects only the current cast session;
+the sink process stays running and advertises again for the next phone
+connection. Press `Ctrl+C` (or stop it from the GUI) to stop the sink itself.
+
 ## git history
 
 1. Original source imported as `src/`
