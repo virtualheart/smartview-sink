@@ -3,11 +3,12 @@
 
 Runs a GStreamer pipeline, detects black letterbox/pillarbox borders in the
 decoded video (some phones send a portrait image centered inside a 1280x720
-frame), crops those borders with `videocrop`, and resizes the video window to
-fit the screen when the phone rotates.  It also drives `videoscale` +
-`videobox` so the picture scales with the aspect ratio preserved (letterboxed)
-whenever the user manually resizes the window, because `ximagesink` itself
-does not rescale frames on X11 window resizes.
+frame) and crops those borders with `videocrop`.  The window is fitted to the
+screen once when playback starts; after that its size belongs to the user and
+is never changed automatically.  The helper drives `videoscale` + `videobox`
+so the picture is always scaled into the current window with its aspect ratio
+preserved (letterbox/pillarbox), including manual window resizes and content
+orientation changes.
 
 Usage: gst-smart-player.py '<gst-launch pipeline description>'
 The pipeline must contain `videocrop name=smartcrop`, `videoscale`,
@@ -302,6 +303,8 @@ class SmartPlayer:
         self.last_apply_time = 0.0
         self.last_fit_time = 0.0
         self.fit_pending = False
+        self.auto_fit_done = False
+        self.applied_aspect = None
         self.idle_queued = False
         self.closing = False
         self.quit_code = 0
@@ -392,6 +395,20 @@ class SmartPlayer:
             return
         if self.applied_crop and all(abs(a - b) <= 12 for a, b in zip(crop, self.applied_crop)):
             return
+        out_w = w - crop[0] - crop[2]
+        out_h = h - crop[1] - crop[3]
+        if out_w <= 0 or out_h <= 0:
+            return
+        new_aspect = out_w / out_h
+        if self.applied_aspect is not None:
+            # Ignore small aspect refinements (dark scenes, compression noise
+            # at video borders); otherwise they make the picture jump/scale
+            # several percent during playback for no visible benefit.
+            same_orientation = (new_aspect >= 1.0) == (self.applied_aspect >= 1.0)
+            if same_orientation:
+                ratio = new_aspect / self.applied_aspect
+                if 0.90 <= ratio <= (1.0 / 0.90):
+                    return
         self.history.clear()
         self.last_apply_time = now
         self.queue_apply(crop, w, h)
@@ -521,6 +538,7 @@ class SmartPlayer:
             out_h = h - top - bottom
             aspect = out_w / out_h if out_h else w / h
             self.last_aspect = aspect
+            self.applied_aspect = aspect
             self.content_size = (out_w, out_h)
             log(
                 f"content crop: full={w}x{h} -> {out_w}x{out_h} "
@@ -535,19 +553,19 @@ class SmartPlayer:
         return False
 
     def maybe_fit(self, aspect):
-        now = time.monotonic()
-        landscape = aspect >= 1.0
-        changed = self.fit_aspect is None or landscape != self.fit_landscape
-        if self.fit_aspect and not changed:
-            ratio = aspect / self.fit_aspect
-            changed = ratio > 1.30 or ratio < 0.77
-        if self.fit_aspect is not None and not changed:
+        # Fit the window once, on the first detected content.  After that the
+        # user owns the window size: content orientation/aspect changes only
+        # change how the picture is letterboxed inside that window, never the
+        # window geometry (which would interrupt whatever they are watching).
+        if self.auto_fit_done:
             return False
-        if self.fit_aspect is not None and now - self.last_fit_time < 1.5:
-            return False
+        if self.fit_pending:
+            self.fit_aspect = aspect
+            self.try_fit_pending()
+            return True
         self.fit_aspect = aspect
-        self.fit_landscape = landscape
-        self.last_fit_time = now
+        self.fit_landscape = aspect >= 1.0
+        self.last_fit_time = time.monotonic()
         self.fit_pending = True
         self.try_fit_pending()
         return True
@@ -647,6 +665,7 @@ class SmartPlayer:
         if self.xid is not None and self.fit_aspect:
             size = self.x11.fit_window(self.xid, self.fit_aspect)
             self.fit_pending = False
+            self.auto_fit_done = True
             if size:
                 self.applied_window_size = size
                 self.window_candidate = size

@@ -799,9 +799,10 @@ fn build_player_command(
     let helper = player_helper_path();
     // ximagesink renders correctly on radeonsi/Xfce, but on its own it does
     // not scale a frame when the window is resized.  The helper therefore
-    // crops black phone borders, clears/centres the window on orientation
-    // changes, and drives videoscale + videobox to letterbox the picture into
-    // the current window size whenever the user resizes it.
+    // crops black phone borders, fits the window once at startup (never
+    // resizing it behind the user's back afterwards), and drives videoscale +
+    // videobox to letterbox the picture into the current window size, both on
+    // manual resizes and when the phone content changes orientation/aspect.
     let video_elements = if helper.is_some() {
         format!(
             "avdec_h264 ! {raw_queue} ! videoconvert ! video/x-raw,format=I420 \
