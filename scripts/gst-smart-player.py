@@ -4,12 +4,15 @@
 Runs a GStreamer pipeline, detects black letterbox/pillarbox borders in the
 decoded video (some phones send a portrait image centered inside a 1280x720
 frame), crops those borders with `videocrop`, and resizes the video window to
-fit the screen when the phone rotates.  The X11 sink keeps the content
-aspect ratio correct whenever the user resizes the window.
+fit the screen when the phone rotates.  It also drives `videoscale` +
+`videobox` so the picture scales with the aspect ratio preserved (letterboxed)
+whenever the user manually resizes the window, because `ximagesink` itself
+does not rescale frames on X11 window resizes.
 
 Usage: gst-smart-player.py '<gst-launch pipeline description>'
-The pipeline must contain a `videocrop name=smartcrop` element and a
-`ximagesink name=smartsink` element.
+The pipeline must contain `videocrop name=smartcrop`, `videoscale`,
+`capsfilter name=scalecaps`, `videobox name=smartbox`,
+`capsfilter name=boxcaps`, and `ximagesink name=smartsink`.
 """
 
 import ctypes
@@ -194,9 +197,9 @@ class X11:
                 continue
         return None
 
-    def window_alive(self, win):
+    def window_size(self, win):
         if not self.ok or not win:
-            return False
+            return None
         try:
             r = ctypes.c_ulong()
             x = ctypes.c_int()
@@ -205,21 +208,22 @@ class X11:
             h = ctypes.c_uint()
             bw = ctypes.c_uint()
             depth = ctypes.c_uint()
-            return bool(
-                self.x.XGetGeometry(
-                    self.dpy,
-                    win,
-                    ctypes.byref(r),
-                    ctypes.byref(x),
-                    ctypes.byref(y),
-                    ctypes.byref(w),
-                    ctypes.byref(h),
-                    ctypes.byref(bw),
-                    ctypes.byref(depth),
-                )
+            ok = self.x.XGetGeometry(
+                self.dpy,
+                win,
+                ctypes.byref(r),
+                ctypes.byref(x),
+                ctypes.byref(y),
+                ctypes.byref(w),
+                ctypes.byref(h),
+                ctypes.byref(bw),
+                ctypes.byref(depth),
             )
+            if not ok or w.value == 0 or h.value == 0:
+                return None
+            return (int(w.value), int(h.value))
         except Exception:
-            return False
+            return None
 
     def rename(self, win, title="SmartView Sink"):
         if not self.ok or not win:
@@ -252,15 +256,18 @@ class X11:
                 if w > max_w:
                     w = max_w
                     h = int(round(w / aspect))
-            w = max(160, int(w))
-            h = max(160, int(h))
+            # Keep client dimensions even: the software scaler outputs I420.
+            w = max(160, int(w) & ~1)
+            h = max(160, int(h) & ~1)
             x = max(0, (sw - w) // 2)
             y = max(0, (sh - h) // 2)
             self.x.XMoveResizeWindow(self.dpy, win, x, y, w, h)
             self.x.XFlush(self.dpy)
             log(f"window fit -> {w}x{h}+{x}+{y} (aspect {aspect:.3f})")
+            return (w, h)
         except Exception as exc:
             log(f"window fit failed: {exc}")
+            return None
 
 
 class SmartPlayer:
@@ -269,7 +276,19 @@ class SmartPlayer:
         self.crop = self.pipeline.get_by_name("smartcrop")
         self.sink = self.pipeline.get_by_name("smartsink")
         if self.crop is None or self.sink is None:
-            raise RuntimeError("pipeline needs videocrop name=smartcrop and glimagesink name=smartsink")
+            raise RuntimeError("pipeline needs videocrop name=smartcrop and ximagesink name=smartsink")
+        self.scalecaps = self.pipeline.get_by_name("scalecaps")
+        self.smartbox = self.pipeline.get_by_name("smartbox")
+        self.boxcaps = self.pipeline.get_by_name("boxcaps")
+        self.scale_mode = (
+            self.scalecaps is not None
+            and self.smartbox is not None
+            and self.boxcaps is not None
+        )
+        if self.scale_mode:
+            # The pipeline already scales/letterboxes frames to the exact
+            # window size; the sink only displays them 1:1.
+            self.sink.set_property("force-aspect-ratio", False)
         self.x11 = X11()
         self.xid = None
         self.frames = 0
@@ -286,6 +305,16 @@ class SmartPlayer:
         self.idle_queued = False
         self.closing = False
         self.quit_code = 0
+        self.content_size = None
+        self.scale_key = None
+        self.scale_pending = None
+        self.scale_pending_client = None
+        self.scale_probe_pad = None
+        self.scale_probe_id = None
+        self.applied_window_size = None
+        self.window_candidate = None
+        self.window_candidate_count = 0
+        self.scale_idle = False
 
     def on_buffer(self, pad, info):
         self.frames += 1
@@ -492,11 +521,15 @@ class SmartPlayer:
             out_h = h - top - bottom
             aspect = out_w / out_h if out_h else w / h
             self.last_aspect = aspect
+            self.content_size = (out_w, out_h)
             log(
                 f"content crop: full={w}x{h} -> {out_w}x{out_h} "
                 f"(l={left} t={top} r={right} b={bottom}, aspect {aspect:.3f})"
             )
-            self.maybe_fit(aspect)
+            if not self.maybe_fit(aspect) and self.xid is not None and self.scale_mode:
+                size = self.x11.window_size(self.xid)
+                if size:
+                    self.update_render_size(size[0], size[1], force=True)
         except Exception as exc:
             log(f"applying crop failed: {exc}")
         return False
@@ -509,14 +542,100 @@ class SmartPlayer:
             ratio = aspect / self.fit_aspect
             changed = ratio > 1.30 or ratio < 0.77
         if self.fit_aspect is not None and not changed:
-            return
+            return False
         if self.fit_aspect is not None and now - self.last_fit_time < 1.5:
-            return
+            return False
         self.fit_aspect = aspect
         self.fit_landscape = landscape
         self.last_fit_time = now
         self.fit_pending = True
         self.try_fit_pending()
+        return True
+
+    def update_render_size(self, win_w, win_h, force=False):
+        if not self.scale_mode or self.content_size is None:
+            return
+        try:
+            # I420 needs even dimensions.  Round to the nearest even size that
+            # fits the window, then centre the scaled picture with videobox.
+            W = max(16, int(win_w) & ~1)
+            H = max(16, int(win_h) & ~1)
+            cw0, ch0 = self.content_size
+            if cw0 <= 0 or ch0 <= 0:
+                return
+            scale = min(W / cw0, H / ch0)
+            cw = min(W, max(2, int(round(cw0 * scale)) & ~1))
+            ch = min(H, max(2, int(round(ch0 * scale)) & ~1))
+            left = (W - cw) // 2
+            right = W - cw - left
+            top = (H - ch) // 2
+            bottom = H - ch - top
+            key = (W, H, cw, ch, left, right, top, bottom)
+            client = (int(win_w), int(win_h))
+            if key == self.scale_key and not force and self.scale_probe_id is None:
+                self.applied_window_size = client
+                return
+            if self.scale_probe_id is not None and self.scale_pending == key:
+                self.scale_pending_client = client
+                return
+            self.scale_pending = key
+            self.scale_pending_client = client
+            if self.scale_probe_id is None:
+                # Block the video stream at the crop output while the caps and
+                # box borders are changed together.  Without this a buffer can
+                # slip between the two property updates and fail negotiation.
+                pad = self.crop.get_static_pad("src")
+                self.scale_probe_id = pad.add_probe(
+                    Gst.PadProbeType.BLOCK_DOWNSTREAM, self.on_scale_blocked, None
+                )
+                self.scale_probe_pad = pad
+        except Exception as exc:
+            log(f"updating render size failed: {exc}")
+
+    def on_scale_blocked(self, _pad, _info, _data=None):
+        GLib.idle_add(self.apply_blocked_scale)
+        return Gst.PadProbeReturn.OK
+
+    def apply_blocked_scale(self):
+        try:
+            key = self.scale_pending
+            if key is not None and not self.closing:
+                W, H, cw, ch, left, right, top, bottom = key
+                self.smartbox.set_property("left", -left)
+                self.smartbox.set_property("right", -right)
+                self.smartbox.set_property("top", -top)
+                self.smartbox.set_property("bottom", -bottom)
+                self.scalecaps.set_property(
+                    "caps",
+                    Gst.Caps.from_string(f"video/x-raw,format=I420,width={cw},height={ch}"),
+                )
+                self.boxcaps.set_property(
+                    "caps",
+                    Gst.Caps.from_string(f"video/x-raw,format=I420,width={W},height={H}"),
+                )
+                self.scale_key = key
+                self.applied_window_size = self.scale_pending_client or (W, H)
+                self.scale_pending = None
+                log(
+                    f"render fit -> window {W}x{H} content {cw}x{ch} "
+                    f"(borders l={left} r={right} t={top} b={bottom})"
+                )
+        except Exception as exc:
+            log(f"updating render size failed: {exc}")
+        finally:
+            self.remove_scale_probe()
+        return False
+
+    def remove_scale_probe(self):
+        pad = self.scale_probe_pad
+        probe_id = self.scale_probe_id
+        self.scale_probe_id = None
+        self.scale_probe_pad = None
+        if pad is not None and probe_id is not None:
+            try:
+                pad.remove_probe(probe_id)
+            except Exception:
+                pass
 
     def try_fit_pending(self):
         if self.closing or not self.fit_pending:
@@ -526,8 +645,13 @@ class SmartPlayer:
             if self.xid:
                 self.x11.rename(self.xid)
         if self.xid is not None and self.fit_aspect:
-            self.x11.fit_window(self.xid, self.fit_aspect)
+            size = self.x11.fit_window(self.xid, self.fit_aspect)
             self.fit_pending = False
+            if size:
+                self.applied_window_size = size
+                self.window_candidate = size
+                self.window_candidate_count = 0
+                self.update_render_size(size[0], size[1], force=True)
 
     def poll_window(self):
         if self.closing:
@@ -538,7 +662,12 @@ class SmartPlayer:
                 self.x11.rename(self.xid)
                 log("video window ready")
                 self.try_fit_pending()
-        elif not self.x11.window_alive(self.xid):
+                size = self.x11.window_size(self.xid)
+                if size and self.content_size and self.scale_mode:
+                    self.update_render_size(size[0], size[1], force=True)
+            return True
+        size = self.x11.window_size(self.xid)
+        if size is None:
             # ximagesink does not always report a destroyed X window on its
             # bus; notice the window disappearing ourselves and tell the core.
             self.closing = True
@@ -546,7 +675,32 @@ class SmartPlayer:
             self.quit_code = 42
             self.loop.quit()
             return False
+        if self.scale_mode and self.content_size:
+            if size == self.window_candidate:
+                self.window_candidate_count += 1
+            else:
+                self.window_candidate = size
+                self.window_candidate_count = 1
+            # Wait until a manual resize settles (~400 ms) before changing
+            # scaler caps, so dragging the window does not thrash playback.
+            if (
+                self.window_candidate_count >= 3
+                and size != self.applied_window_size
+                and not self.scale_idle
+            ):
+                self.scale_idle = True
+                GLib.idle_add(self.apply_pending_scale, size)
         return True
+
+    def apply_pending_scale(self, size):
+        self.scale_idle = False
+        if self.closing:
+            return False
+        current = self.x11.window_size(self.xid) if self.xid else None
+        if current != size:
+            return False
+        self.update_render_size(size[0], size[1], force=False)
+        return False
 
     def on_bus_message(self, _bus, msg):
         mtype = msg.type
@@ -592,11 +746,14 @@ class SmartPlayer:
 
         self.pipeline.set_state(Gst.State.PLAYING)
         self.loop.run()
+        self.remove_scale_probe()
         self.pipeline.set_state(Gst.State.NULL)
         return self.quit_code
 
     def shutdown(self):
         self.closing = True
+        self.scale_pending = None
+        self.remove_scale_probe()
         self.pipeline.set_state(Gst.State.NULL)
         self.loop.quit()
         return False

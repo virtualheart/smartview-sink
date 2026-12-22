@@ -797,16 +797,20 @@ fn build_player_command(
     // the jitter buffer instead of adding a fixed 100 ms on top.
     let ts_latency = (tuning.latency_ms / 2).clamp(10, 200);
     let helper = player_helper_path();
-    // ximagesink handles X11 resizes without the GL viewport/lens artifacts
-    // glimagesink showed with radeonsi under Xfce.  The helper script crops
-    // black pillarbox/letterbox borders added by some phones and fits the
-    // window to the phone orientation, so the picture fills the window in both
-    // portrait and landscape.
+    // ximagesink renders correctly on radeonsi/Xfce, but on its own it does
+    // not scale a frame when the window is resized.  The helper therefore
+    // crops black phone borders, clears/centres the window on orientation
+    // changes, and drives videoscale + videobox to letterbox the picture into
+    // the current window size whenever the user resizes it.
     let video_elements = if helper.is_some() {
         format!(
             "avdec_h264 ! {raw_queue} ! videoconvert ! video/x-raw,format=I420 \
              ! videocrop name=smartcrop left=0 right=0 top=0 bottom=0 \
-             ! videoconvert ! ximagesink name=smartsink force-aspect-ratio=true {sync}"
+             ! videoscale name=smartscale \
+             ! capsfilter name=scalecaps caps=\"video/x-raw,format=I420,width=1280,height=720\" \
+             ! videobox name=smartbox fill=black \
+             ! capsfilter name=boxcaps caps=\"video/x-raw,format=I420,width=1280,height=720\" \
+             ! videoconvert ! ximagesink name=smartsink force-aspect-ratio=false {sync}"
         )
     } else {
         format!("avdec_h264 ! {raw_queue} ! videoconvert ! autovideosink {sync}")

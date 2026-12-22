@@ -36,7 +36,7 @@ What each GStreamer package provides in this pipeline:
 - `gstreamer1.0-plugins-bad` — `tsdemux`, `h264parse`
 - `gstreamer1.0-libav` — `avdec_h264`, `avdec_aac`
 - `gstreamer1.0-x` — `ximagesink` (video output; scales correctly on window resize, preserves aspect ratio)
-- `python3` + `python3-gi` — `scripts/gst-smart-player.py` helper used by the core to crop black letterbox/pillarbox borders and auto-fit the window when the phone rotates
+- `python3` + `python3-gi` — `scripts/gst-smart-player.py` helper used by the core to crop black letterbox/pillarbox borders, auto-fit the window when the phone rotates, and scale/letterbox the picture when the window is manually resized
 
 **Optional debug capture (`--debug`, writes `.pcap`):**
 
