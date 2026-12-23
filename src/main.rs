@@ -76,7 +76,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use net::GroupNet;
-use rtsp::{Quality, RtspSink, Tuning};
+use rtsp::{Decoder, Quality, RtspSink, Tuning};
 use wpa::{arg_value, parse_event, split_args, WpaCtrl};
 
 const WFD_SUBELEM: &str = "000600111c4400c8";
@@ -144,6 +144,7 @@ impl Default for Config {
                 latency_ms: 50,
                 sync: false,
                 quality: Quality::P720,
+                decoder: Decoder::Auto,
             },
         }
     }
@@ -166,6 +167,8 @@ OPTIONS:
     --no-dhcp            Only form the Wi-Fi Direct group (no IP/DHCP setup)
     --debug <file>       Write detailed logs (and a .pcap packet capture) to <file>
     --quality <q>        720p | 1080p | max (default: 720p)
+    --decoder <mode>     auto | hw | sw (default: auto; VA-API hardware decode
+                           when available, with automatic software fallback)
     --latency <ms>       Jitter buffer, 20-2000 (default: 50)
     --sync               Sync video/audio to the pipeline clock (adds latency)
     --no-sync            Show frames on arrival, without audio/video sync (default)
@@ -231,6 +234,14 @@ fn parse_config() -> Result<Option<Config>, String> {
                     Some("1080p") => Quality::P1080,
                     Some("max") => Quality::Max,
                     _ => return Err("--quality must be 720p, 1080p or max".to_string()),
+                };
+            }
+            "--decoder" => {
+                cfg.tuning.decoder = match args.next().as_deref() {
+                    Some("auto") => Decoder::Auto,
+                    Some("hw") => Decoder::Hw,
+                    Some("sw") => Decoder::Sw,
+                    _ => return Err("--decoder must be auto, hw or sw".to_string()),
                 };
             }
             "--latency" => {
@@ -795,6 +806,7 @@ struct App {
     prev: Prev,
     phase: Phase,
     group_if: Option<String>,
+    group_if_sys_path: Option<PathBuf>,
     group_role: Option<String>,
     net: Option<GroupNet>,
     rtsp: Option<RtspSink>,
@@ -1063,6 +1075,7 @@ impl App {
         if let Some(ifname) = self.group_if.take() {
             let _ = self.cmd.command(&format!("P2P_GROUP_REMOVE {ifname}"));
         }
+        self.group_if_sys_path = None;
         self.group_role = None;
         self.phase = Phase::Idle;
         self.pending_peer = None;
@@ -1179,6 +1192,7 @@ impl App {
         if let Some(ifname) = self.group_if.take() {
             let _ = self.cmd.command(&format!("P2P_GROUP_REMOVE {ifname}"));
         }
+        self.group_if_sys_path = None;
         self.group_role = None;
         self.phase = Phase::Idle;
         self.pending_peer = None;
@@ -1213,6 +1227,7 @@ impl App {
             .unwrap_or("?");
         logln!("[p2p] GROUP STARTED: interface={ifname} role={role} ssid={ssid} freq={freq}");
 
+        self.group_if_sys_path = Some(PathBuf::from(format!("/sys/class/net/{ifname}")));
         self.group_if = Some(ifname.clone());
         self.group_role = Some(role.clone());
         self.phase = Phase::Active;
@@ -1263,6 +1278,7 @@ impl App {
                 net.stop();
             }
             self.group_if = None;
+            self.group_if_sys_path = None;
             self.group_role = None;
             self.phase = Phase::Idle;
             self.pending_peer = None;
@@ -1307,10 +1323,10 @@ impl App {
                 .map_or(true, |t| now.duration_since(t) >= Duration::from_secs(20))
         {
             self.last_radio_check = Some(now);
-            let iface = self.cfg.iface.clone();
+            let iface = &self.cfg.iface;
             logln!("[wpa] no WFD peer seen yet; inspecting radio work on {iface}");
-            let _ = radio_work_show(&self.cmd, &iface, "idle");
-            let wlan = station_iface(&iface);
+            let _ = radio_work_show(&self.cmd, iface, "idle");
+            let wlan = station_iface(iface);
             dump_wlan_station(wlan, "idle");
             if let Some(freq) = wlan_station_freq(wlan) {
                 if freq < 2500 && freq != self.go_freq && !self.radio_recovery_tried {
@@ -1332,8 +1348,8 @@ impl App {
                 .station_connected_at
                 .map_or(false, |t| now.duration_since(t) >= Duration::from_secs(20))
         {
-            if let Some(ifname) = self.group_if.clone() {
-                let detail = station_stats(&ifname);
+            if let Some(ifname) = self.group_if.as_deref() {
+                let detail = station_stats(ifname);
                 logln!(
                     "[p2p] phone associated for 20s but no DHCP lease/RTSP attempt ({detail}); resetting group and re-advertising"
                 );
@@ -1345,8 +1361,9 @@ impl App {
         // The WFD source (phone) listens on TCP 7236; the sink must connect to
         // it once the group interface has an IP for the phone.
         if self.phase == Phase::Active && self.rtsp.is_none() && self.net.is_some() {
-            if let Some(ifname) = self.group_if.clone() {
-                if let Some(peer_ip) = net::peer_ip(&ifname) {
+            if let Some(ifname) = self.group_if.as_deref() {
+                let is_go = self.group_role.as_deref() == Some("GO");
+                if let Some(peer_ip) = net::peer_ip(ifname, is_go) {
                     match RtspSink::start(&peer_ip, 7236, self.cfg.tuning) {
                         Ok(rtsp) => {
                             logln!("[rtsp] phone address on {ifname}: {peer_ip}");
@@ -1360,9 +1377,12 @@ impl App {
 
         // If the group interface vanished without a P2P-GROUP-REMOVED event,
         // recover rather than waiting forever.
-        if let Some(ifname) = self.group_if.clone() {
-            if !std::path::Path::new(&format!("/sys/class/net/{ifname}")).exists() {
-                logln!("[p2p] group interface {ifname} disappeared; re-advertising");
+        if let Some(sys_path) = self.group_if_sys_path.as_deref() {
+            if !sys_path.exists() {
+                if let Some(ifname) = self.group_if.take() {
+                    logln!("[p2p] group interface {ifname} disappeared; re-advertising");
+                }
+                self.group_if_sys_path = None;
                 if let Some(capture) = self.capture.take() {
                     capture.stop();
                 }
@@ -1372,7 +1392,6 @@ impl App {
                 if let Some(net) = self.net.take() {
                     net.stop();
                 }
-                self.group_if = None;
                 self.group_role = None;
                 self.phase = Phase::Idle;
                 self.pending_peer = None;
@@ -1391,12 +1410,13 @@ impl App {
                 self.relisten_at = None;
                 self.start_find(false);
             }
-            if let Some((mac, t)) = self.nudge_target.clone() {
-                let due = now.duration_since(t) >= Duration::from_secs(2);
+            if let Some((mac, t)) = self.nudge_target.as_ref() {
+                let due = now.duration_since(*t) >= Duration::from_secs(2);
                 let allowed = self
                     .last_nudge
                     .map_or(true, |n| now.duration_since(n) >= Duration::from_secs(9));
                 if due && allowed {
+                    let mac = mac.clone();
                     self.last_nudge = Some(now);
                     self.relisten_at = Some(now + Duration::from_millis(1500));
                     self.nudges_left = self.nudges_left.saturating_sub(1);
@@ -1580,6 +1600,7 @@ fn run(cfg: Config) -> Result<(), String> {
         prev,
         phase: Phase::Idle,
         group_if: None,
+        group_if_sys_path: None,
         group_role: None,
         net: None,
         rtsp: None,
@@ -1611,7 +1632,14 @@ fn run(cfg: Config) -> Result<(), String> {
     );
 
     while !STOP.load(Ordering::SeqCst) && !app.quit {
-        match app.mon.recv_event(Duration::from_millis(250)) {
+        // Poll briskly right after group formation so DHCP lease pickup starts
+        // RTSP immediately; relax while streaming to minimize idle wakeups.
+        let poll_timeout = match app.phase {
+            Phase::Active if app.rtsp.is_none() => Duration::from_millis(100),
+            Phase::Active => Duration::from_millis(400),
+            Phase::Idle | Phase::Negotiating => Duration::from_millis(250),
+        };
+        match app.mon.recv_event(poll_timeout) {
             Ok(Some(raw)) => app.handle_raw(&raw),
             Ok(None) => {}
             Err(e) => {

@@ -41,10 +41,9 @@ pub fn kill_stale_dnsmasq() {
     for entry in entries.flatten() {
         let Ok(pid) = entry.file_name().to_string_lossy().parse::<i32>() else { continue };
         let Ok(raw) = fs::read(entry.path().join("cmdline")) else { continue };
-        let line = String::from_utf8_lossy(&raw).replace('\0', " ");
-        if line.starts_with("dnsmasq ")
-            && line.contains("--interface=p2p-")
-            && line.contains("smartview-dnsmasq-")
+        if raw.starts_with(b"dnsmasq\0")
+            && contains_bytes(&raw, b"--interface=p2p-")
+            && contains_bytes(&raw, b"smartview-dnsmasq-")
         {
             logln!("[net] stopping leftover DHCP server (pid {pid})");
             unsafe {
@@ -52,6 +51,10 @@ pub fn kill_stale_dnsmasq() {
             }
         }
     }
+}
+
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.windows(needle.len()).any(|w| w == needle)
 }
 
 /// Turn Wi-Fi power saving off (it causes latency spikes).  Returns true if it
@@ -207,18 +210,26 @@ impl GroupNet {
 
 /// IPv4 address of the peer on the P2P group interface, learned from the
 /// dnsmasq lease file (PC is GO) or from the kernel neighbor table.
-pub fn peer_ip(ifname: &str) -> Option<String> {
-    let lease = runtime_path(&format!("smartview-lease-{ifname}"));
-    if let Ok(text) = fs::read_to_string(&lease) {
-        for line in text.lines() {
-            let mut fields = line.split_whitespace();
-            let _expiry = fields.next();
-            let _mac = fields.next();
-            if let Some(ip) = fields.next() {
-                if ip.parse::<std::net::Ipv4Addr>().is_ok() {
-                    return Some(ip.to_string());
+pub fn peer_ip(ifname: &str, is_go: bool) -> Option<String> {
+    if is_go {
+        let lease = runtime_path(&format!("smartview-lease-{ifname}"));
+        if let Ok(text) = fs::read_to_string(&lease) {
+            for line in text.lines() {
+                let mut fields = line.split_whitespace();
+                let _expiry = fields.next();
+                let _mac = fields.next();
+                if let Some(ip) = fields.next() {
+                    if ip.parse::<std::net::Ipv4Addr>().is_ok() {
+                        return Some(ip.to_string());
+                    }
                 }
             }
+        }
+    }
+    // Fast path: read /proc/net/arp directly without spawning `ip`.
+    if let Ok(arp) = fs::read_to_string("/proc/net/arp") {
+        if let Some(ip) = parse_arp_table(&arp, ifname) {
+            return Some(ip);
         }
     }
     let output = Command::new("ip")
@@ -234,6 +245,24 @@ pub fn peer_ip(ifname: &str) -> Option<String> {
             continue;
         }
         if let Some(ip) = line.split_whitespace().next() {
+            if ip.parse::<std::net::Ipv4Addr>().is_ok() {
+                return Some(ip.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn parse_arp_table(arp: &str, ifname: &str) -> Option<String> {
+    for line in arp.lines().skip(1) {
+        let mut fields = line.split_whitespace();
+        let ip = fields.next()?;
+        let _hw_type = fields.next();
+        let flags = fields.next().unwrap_or("");
+        let _hw_addr = fields.next();
+        let _mask = fields.next();
+        let dev = fields.next().unwrap_or("");
+        if dev == ifname && flags != "0x0" && !flags.is_empty() && ip != "0.0.0.0" {
             if ip.parse::<std::net::Ipv4Addr>().is_ok() {
                 return Some(ip.to_string());
             }
@@ -297,12 +326,19 @@ fn terminate(child: &mut Child) {
         kill(pid, SIGTERM);
     }
 
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let start = Instant::now();
+    let deadline = start + Duration::from_secs(2);
     loop {
         match child.try_wait() {
             Ok(Some(_)) => return,
             Ok(None) if Instant::now() < deadline => {
-                thread::sleep(Duration::from_millis(50));
+                // Poll briskly right after SIGTERM for fast teardown/reconnect.
+                let delay = if start.elapsed() < Duration::from_millis(300) {
+                    Duration::from_millis(15)
+                } else {
+                    Duration::from_millis(50)
+                };
+                thread::sleep(delay);
             }
             _ => break,
         }
@@ -313,5 +349,28 @@ fn terminate(child: &mut Child) {
     if let Some(mut stderr) = child.stderr.take() {
         let mut sink = Vec::new();
         let _ = stderr.read_to_end(&mut sink);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_arp_table_entry() {
+        let sample = "\
+IP address       HW type     Flags       HW address            Mask     Device
+192.168.1.1      0x1         0x2         11:22:33:44:55:66     *        wlan0
+192.168.49.1     0x1         0x0         00:00:00:00:00:00     *        p2p-wlan0-0
+192.168.49.1     0x1         0x2         aa:bb:cc:dd:ee:ff     *        p2p-wlan0-0
+";
+        assert_eq!(parse_arp_table(sample, "p2p-wlan0-0").as_deref(), Some("192.168.49.1"));
+        assert_eq!(parse_arp_table(sample, "p2p-wlan0-9"), None);
+    }
+
+    #[test]
+    fn detects_byte_subslice() {
+        assert!(contains_bytes(b"dnsmasq\0--interface=p2p-wlan0-0\0", b"--interface=p2p-"));
+        assert!(!contains_bytes(b"dnsmasq\0--interface=wlan0\0", b"--interface=p2p-"));
     }
 }

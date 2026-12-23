@@ -56,11 +56,17 @@ ROLE_CHOICES = [
     ("GO — PC is hotspot", "go"),
 ]
 QUALITY_CHOICES = ["720p", "1080p", "max"]
+DECODER_CHOICES = [
+    ("Auto (VA-API)", "auto"),
+    ("Hardware (VA-API)", "hw"),
+    ("Software (CPU)", "sw"),
+]
 CHANNEL_CHOICES = ["Auto (follow wlan0)"] + [str(i) for i in range(1, 14)]
 DEFAULT_SETTINGS = {
     "name": "Kali SmartView",
     "role": "client",
     "quality": "720p",
+    "decoder": "auto",
     "latency": 50,
     "sync": False,
     "channel": CHANNEL_CHOICES[0],
@@ -166,10 +172,14 @@ class SmartViewGui(tk.Tk):
         role_value = dict((label, val) for label, val in ROLE_CHOICES).get(
             self.role_var.get(), DEFAULT_SETTINGS["role"]
         )
+        decoder_value = dict((label, val) for label, val in DECODER_CHOICES).get(
+            self.decoder_var.get(), DEFAULT_SETTINGS["decoder"]
+        )
         data = {
             "name": self.name_var.get().strip(),
             "role": role_value,
             "quality": self.quality_var.get(),
+            "decoder": decoder_value,
             "latency": self.latency_var.get(),
             "sync": self.sync_var.get(),
             "channel": self.channel_var.get(),
@@ -193,6 +203,12 @@ class SmartViewGui(tk.Tk):
         self.role_var.set(role_labels.get(role, ROLE_CHOICES[0][0]))
         quality = s.get("quality", DEFAULT_SETTINGS["quality"])
         self.quality_var.set(quality if quality in QUALITY_CHOICES else DEFAULT_SETTINGS["quality"])
+        decoder = s.get("decoder", DEFAULT_SETTINGS["decoder"])
+        dec_label_to_val = {label: val for label, val in DECODER_CHOICES}
+        if decoder in dec_label_to_val:
+            decoder = dec_label_to_val[decoder]
+        dec_val_to_label = {val: label for label, val in DECODER_CHOICES}
+        self.decoder_var.set(dec_val_to_label.get(decoder, DECODER_CHOICES[0][0]))
         latency = int(s.get("latency", DEFAULT_SETTINGS["latency"]))
         latency = max(20, min(300, latency))
         self.latency_var.set(latency)
@@ -366,6 +382,16 @@ class SmartViewGui(tk.Tk):
         self.channel_box = ttk.Combobox(cframe, textvariable=self.channel_var, values=CHANNEL_CHOICES, state="readonly")
         self.channel_box.pack(fill="x")
 
+        self._field_label(cfg, "Video decoder")
+        self.decoder_var = tk.StringVar()
+        self.decoder_box = ttk.Combobox(
+            cfg,
+            textvariable=self.decoder_var,
+            values=[d[0] for d in DECODER_CHOICES],
+            state="readonly",
+        )
+        self.decoder_box.pack(fill="x", pady=(0, 10))
+
         lrow = tk.Frame(cfg, bg=CARD)
         lrow.pack(fill="x", pady=(0, 6))
         self._field_label(lrow, "Jitter buffer latency")
@@ -479,26 +505,34 @@ class SmartViewGui(tk.Tk):
         pass
 
     # ---------- logging ----------
-    def _append_log(self, line):
-        line = line.rstrip("\r\n")
-        if not line:
-            return
-        tag = None
+    def _classify_log(self, line):
         low = line.lower()
         if any(k in low for k in ("error", "failed", "failure", "exited unexpectedly", "incorrect password", "sorry, try again")):
-            tag = "err"
-        elif any(k in low for k in ("retry", "timed out", "timeout", "warn")):
-            tag = "warn"
-        elif any(k in low for k in ("play accepted", "group started", "ready on", "settings restored", "still running")):
-            tag = "ok"
+            return "err"
+        if any(k in low for k in ("retry", "timed out", "timeout", "warn")):
+            return "warn"
+        if any(k in low for k in ("play accepted", "group started", "ready on", "settings restored", "still running")):
+            return "ok"
+        return None
+
+    def _append_log_batch(self, lines):
+        cleaned = [l.rstrip("\r\n") for l in lines]
+        cleaned = [l for l in cleaned if l]
+        if not cleaned:
+            return
         self.log_text.configure(state="normal")
-        self.log_text.insert("end", line + "\n", (tag,) if tag else ())
-        # keep memory bounded
+        for line in cleaned:
+            tag = self._classify_log(line)
+            self.log_text.insert("end", line + "\n", (tag,) if tag else ())
+        # keep memory bounded (check once per batch instead of per line)
         if int(self.log_text.index("end-1c").split(".")[0]) > 4000:
             self.log_text.delete("1.0", "500.0")
         self.log_text.configure(state="disabled")
         if self.autoscroll_var.get():
             self.log_text.see("end")
+
+    def _append_log(self, line):
+        self._append_log_batch((line,))
 
     def _set_status(self, text, color=MUTED, bg=CARD):
         self.status_pill.config(text=f"●  {text}", fg=color, bg=bg)
@@ -527,15 +561,19 @@ class SmartViewGui(tk.Tk):
             self._set_status("Stopped", MUTED)
 
     def _poll_log(self):
+        batch = []
         try:
-            while True:
+            # Cap per tick so a sudden log burst cannot block the Tk event loop.
+            while len(batch) < 200:
                 line = self.log_queue.get_nowait()
-                if line is None:
-                    continue
-                self._append_log(line)
-                self._update_status_from_line(line)
+                if line is not None:
+                    batch.append(line)
         except queue.Empty:
             pass
+        if batch:
+            self._append_log_batch(batch)
+            for line in batch:
+                self._update_status_from_line(line)
         self.after(80, self._poll_log)
 
     # ---------- process ----------
@@ -544,6 +582,7 @@ class SmartViewGui(tk.Tk):
             "--name", self.name_var.get().strip() or "Kali SmartView",
             "--role", dict((label, val) for label, val in ROLE_CHOICES).get(self.role_var.get(), "client"),
             "--quality", self.quality_var.get() or "720p",
+            "--decoder", dict((label, val) for label, val in DECODER_CHOICES).get(self.decoder_var.get(), "auto"),
             "--latency", str(int(round(self.latency_scale.get() / 5.0) * 5)),
         ]
         if self.sync_var.get():
@@ -588,7 +627,7 @@ class SmartViewGui(tk.Tk):
         self.running = running
         state = "normal" if not running else "disabled"
         for w in (self.name_entry, self.role_box, self.quality_box, self.channel_box,
-                  self.latency_scale, self.debug_check):
+                  self.decoder_box, self.latency_scale, self.debug_check):
             try:
                 w.configure(state=state)
             except Exception:
@@ -611,16 +650,61 @@ class SmartViewGui(tk.Tk):
                 parent=self,
             )
             return
-        if not self.sudo_password or not self._validate_sudo(self.sudo_password):
-            while True:
-                pw = self._ask_password()
-                if pw is None:
-                    return
-                if self._validate_sudo(pw):
-                    self.sudo_password = pw
-                    break
-                messagebox.showerror(APP_NAME, "Incorrect sudo password. Please try again.", parent=self)
+        self.start_btn.configure(state="disabled")
+        self._set_status("Authenticating…", AMBER)
+        candidate = self.sudo_password
 
+        def finish_auth(ok, pw, prompt_again=False):
+            if not ok:
+                self.start_btn.configure(state="normal")
+                self._set_status("Idle", MUTED)
+                if prompt_again:
+                    messagebox.showerror(APP_NAME, "Incorrect sudo password. Please try again.", parent=self)
+                next_pw = self._ask_password()
+                if next_pw is None:
+                    return
+                self._auth_and_launch(next_pw)
+                return
+            self.sudo_password = pw
+            self._launch_sink()
+
+        if candidate:
+            def worker():
+                ok = self._validate_sudo(candidate)
+                self.after(0, finish_auth, ok, candidate, False)
+            threading.Thread(target=worker, daemon=True).start()
+        else:
+            self.start_btn.configure(state="normal")
+            self._set_status("Idle", MUTED)
+            pw = self._ask_password()
+            if pw is None:
+                return
+            self._auth_and_launch(pw)
+
+    def _auth_and_launch(self, pw):
+        self.start_btn.configure(state="disabled")
+        self._set_status("Authenticating…", AMBER)
+
+        def worker():
+            ok = self._validate_sudo(pw)
+            self.after(0, self._on_auth_result, ok, pw)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_auth_result(self, ok, pw):
+        if not ok:
+            self.start_btn.configure(state="normal")
+            self._set_status("Idle", MUTED)
+            messagebox.showerror(APP_NAME, "Incorrect sudo password. Please try again.", parent=self)
+            next_pw = self._ask_password()
+            if next_pw is None:
+                return
+            self._auth_and_launch(next_pw)
+            return
+        self.sudo_password = pw
+        self._launch_sink()
+
+    def _launch_sink(self):
         self._save_settings()
         try:
             args = self._build_args()
@@ -691,7 +775,7 @@ class SmartViewGui(tk.Tk):
 
     def _sudo_signal(self, sig, target=None):
         args = ["sudo", "-S", "-p", "", "kill", "-s", sig, str(target)] if target else [
-            "sudo", "-S", "-p", "", "pkill", "-s", sig, "-f",
+            "sudo", "-S", "-p", "", "pkill", "--signal", sig, "-f",
             r"/target/release/smartview-sink",
         ]
         try:

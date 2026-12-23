@@ -271,6 +271,11 @@ class X11:
             return None
 
 
+# Translation table mapping luma bytes > 34 to 1 and <= 34 to 0 in C.
+_LUMA_THRESHOLD = 34
+_LUMA_TABLE = bytes(1 if i > _LUMA_THRESHOLD else 0 for i in range(256))
+
+
 class SmartPlayer:
     def __init__(self, desc):
         self.pipeline = Gst.parse_launch(desc)
@@ -281,10 +286,19 @@ class SmartPlayer:
         self.scalecaps = self.pipeline.get_by_name("scalecaps")
         self.smartbox = self.pipeline.get_by_name("smartbox")
         self.boxcaps = self.pipeline.get_by_name("boxcaps")
-        self.scale_mode = (
-            self.scalecaps is not None
-            and self.smartbox is not None
+        self.smartpost = self.pipeline.get_by_name("smartpost")
+        self.hw_post_mode = (
+            self.smartpost is not None
             and self.boxcaps is not None
+            and self.smartbox is None
+        )
+        self.scale_mode = (
+            self.hw_post_mode
+            or (
+                self.scalecaps is not None
+                and self.smartbox is not None
+                and self.boxcaps is not None
+            )
         )
         if self.scale_mode:
             # The pipeline already scales/letterboxes frames to the exact
@@ -293,6 +307,9 @@ class SmartPlayer:
         self.x11 = X11()
         self.xid = None
         self.frames = 0
+        self.probe_every = 5
+        self.stable_probes = 0
+        self.playing_reported = False
         self.history = []
         self.crop_now = None
         self.applied_crop = None
@@ -323,8 +340,10 @@ class SmartPlayer:
         self.frames += 1
         if self.closing:
             return Gst.PadProbeReturn.OK
-        # Inspect roughly 6 frames per second: plenty for orientation/borders.
-        if self.frames % 5 != 1:
+        # Adaptive rate: probe every 5th frame (~6 fps) during startup or when
+        # borders may be changing, and relax to every 15th frame (~2 fps) once
+        # the window fit and crop are stable.
+        if self.frames % self.probe_every != 1:
             return Gst.PadProbeReturn.OK
         try:
             buf = info.get_buffer()
@@ -332,39 +351,54 @@ class SmartPlayer:
             if buf is None or caps is None:
                 return Gst.PadProbeReturn.OK
             vi = GstVideo.VideoInfo.new_from_caps(caps)
-            ok, frame = GstVideo.VideoFrame.map(vi, buf, Gst.MapFlags.READ)
+            w, h = vi.width, vi.height
+            stride = vi.stride[0]
+            offset = vi.offset[0]
+            st = caps.get_structure(0)
+            fmt = st.get_string("format") if st is not None else ""
+            if fmt in (
+                "I420", "YV12", "NV12", "NV21", "I420_10LE", "I420_10BE",
+                "Y42B", "Y444", "GRAY8", "GRAY16_LE", "GRAY16_BE",
+            ):
+                bytes_pp, y_off = 1, 0
+            elif fmt == "AYUV":
+                bytes_pp, y_off = 4, 1
+            elif fmt in ("RGBA", "ABGR", "ARGB", "BGRA", "RGBx", "BGRx", "xRGB", "xBGR"):
+                bytes_pp, y_off = 4, 0
+            else:
+                return Gst.PadProbeReturn.OK
+            if w < 32 or h < 32 or stride < w * bytes_pp:
+                return Gst.PadProbeReturn.OK
+            needed = stride * h
+            ok, mapinfo = buf.map(Gst.MapFlags.READ)
             if not ok:
                 return Gst.PadProbeReturn.OK
             try:
-                fi = frame.info
-                w, h = fi.width, fi.height
-                stride = fi.stride[0]
-                offset = fi.offset[0]
-                st = caps.get_structure(0)
-                fmt = st.get_string("format") if st is not None else ""
-                if fmt in (
-                    "I420", "YV12", "NV12", "NV21", "I420_10LE", "I420_10BE",
-                    "Y42B", "Y444", "GRAY8", "GRAY16_LE", "GRAY16_BE",
-                ):
-                    bytes_pp, y_off = 1, 0
-                elif fmt == "AYUV":
-                    bytes_pp, y_off = 4, 1
-                elif fmt in ("RGBA", "ABGR", "ARGB", "BGRA", "RGBx", "BGRx", "xRGB", "xBGR"):
-                    bytes_pp, y_off = 4, 0
+                data = mapinfo.data
+                if len(data) < offset + needed:
+                    return Gst.PadProbeReturn.OK
+                if offset == 0 and len(data) == needed:
+                    luma = data
                 else:
-                    return Gst.PadProbeReturn.OK
-                if w < 32 or h < 32 or stride < w * bytes_pp:
-                    return Gst.PadProbeReturn.OK
-                luma = buf.extract_dup(offset, stride * h)
+                    luma = data[offset : offset + needed]
+                bbox = self.detect_bbox(luma, w, h, stride, bytes_pp, y_off)
             finally:
-                frame.unmap()
-            if len(luma) < stride * h:
-                return Gst.PadProbeReturn.OK
-            bbox = self.detect_bbox(luma, w, h, stride, bytes_pp, y_off)
+                buf.unmap(mapinfo)
             if bbox is None:
                 # Mostly dark, corrupt or transitional frame: keep the current crop.
                 return Gst.PadProbeReturn.OK
             now = time.monotonic()
+            # Track stability to throttle steady-state probing.
+            if self.auto_fit_done and self.applied_crop is not None:
+                cand_crop = self.make_crop(bbox, w, h)
+                if all(abs(a - b) <= 12 for a, b in zip(cand_crop, self.applied_crop)):
+                    self.stable_probes += 1
+                    if self.stable_probes >= 6:
+                        self.probe_every = 15
+                else:
+                    # Potential orientation/border change: sample faster again.
+                    self.stable_probes = 0
+                    self.probe_every = 5
             self.history.append((now, bbox))
             cutoff = now - 2.4
             self.history = [(t, b) for t, b in self.history if t >= cutoff][-24:]
@@ -379,14 +413,15 @@ class SmartPlayer:
         # Require a consistent result over at least ~1 second and several
         # samples so packet-loss artifacts cannot make the crop/window jump.
         samples = [(t, b) for t, b in self.history if now - t <= 2.2]
-        if len(samples) < 6:
+        min_samples = 6 if self.probe_every <= 5 else 4
+        if len(samples) < min_samples:
             return
         if samples[-1][0] - samples[0][0] < 0.9:
             return
         coords = [[b[i] for _, b in samples] for i in range(4)]
         med = tuple(sorted(c)[len(c) // 2] for c in coords)
         close = [b for _, b in samples if all(abs(b[i] - med[i]) <= 18 for i in range(4))]
-        if len(close) < max(5, int(0.7 * len(samples))):
+        if len(close) < max(3, int(0.7 * len(samples))):
             return
         crop = self.make_crop(med, w, h)
         if crop == self.applied_crop:
@@ -436,29 +471,41 @@ class SmartPlayer:
         # pillarbox must not count as picture content.
         step_x = max(1, w // 160)
         step_y = max(1, h // 90)
-        threshold = 34
-        nx = len(range(0, w, step_x))
-        ny = len(range(0, h, step_y))
+        threshold = _LUMA_THRESHOLD
+        nx = (w + step_x - 1) // step_x
+        ny = (h + step_y - 1) // step_y
         if nx < 8 or ny < 8:
             return None
         grid = []
         col_hits = [0] * nx
-        for sy in range(0, h, step_y):
-            base = sy * stride + y_off
-            row = bytearray(nx)
-            for ix, sx in enumerate(range(0, w, step_x)):
-                if bytes_pp == 1:
-                    val = luma[base + sx]
-                else:
+        if bytes_pp == 1 and y_off == 0:
+            # Fast path for I420/NV12/YV12: C-level stride slice + translate.
+            trans = _LUMA_TABLE
+            for sy in range(0, h, step_y):
+                base = sy * stride
+                sample = bytes(luma[base : base + w : step_x])
+                if max(sample) <= threshold:
+                    grid.append(None)
+                    continue
+                trow = sample.translate(trans)
+                grid.append(trow)
+                for ix in range(len(trow)):
+                    if trow[ix]:
+                        col_hits[ix] += 1
+        else:
+            for sy in range(0, h, step_y):
+                base = sy * stride + y_off
+                row = bytearray(nx)
+                for ix, sx in enumerate(range(0, w, step_x)):
                     off = base + sx * bytes_pp
                     if y_off == 0 and bytes_pp == 4:
                         val = luma[off] | luma[off + 1] | luma[off + 2]
                     else:
                         val = luma[off]
-                if val > threshold:
-                    row[ix] = 1
-                    col_hits[ix] += 1
-            grid.append(row)
+                    if val > threshold:
+                        row[ix] = 1
+                        col_hits[ix] += 1
+                grid.append(row)
         total = sum(col_hits)
         # If almost everything is black (screen off, transition or badly
         # corrupted frame), don't guess a crop.
@@ -468,14 +515,19 @@ class SmartPlayer:
         cols = SmartPlayer._main_run([i for i, c in enumerate(col_hits) if c >= col_need])
         if not cols:
             return None
-        row_need = max(2, int(len(cols) * 0.035))
+        c0, c1 = cols[0], cols[-1] + 1
+        row_need = max(2, int((c1 - c0) * 0.035))
         rows = SmartPlayer._main_run(
-            [iy for iy, row in enumerate(grid) if sum(row[ix] for ix in cols) >= row_need]
+            [
+                iy
+                for iy, row in enumerate(grid)
+                if row is not None and sum(row[c0:c1]) >= row_need
+            ]
         )
         if not rows:
             return None
-        left = cols[0] * step_x
-        right = (cols[-1] + 1) * step_x
+        left = c0 * step_x
+        right = c1 * step_x
         top = rows[0] * step_y
         bottom = (rows[-1] + 1) * step_y
         # Never crop more than a sane border from the frame edges: this keeps
@@ -574,10 +626,27 @@ class SmartPlayer:
         if not self.scale_mode or self.content_size is None:
             return
         try:
-            # I420 needs even dimensions.  Round to the nearest even size that
-            # fits the window, then centre the scaled picture with videobox.
+            # I420/NV12 pipelines prefer even dimensions.
             W = max(16, int(win_w) & ~1)
             H = max(16, int(win_h) & ~1)
+            client = (int(win_w), int(win_h))
+            if self.hw_post_mode:
+                # VA-API postproc with add-borders=true handles scaling and
+                # letterboxing in GPU hardware when boxcaps keeps PAR 1/1.
+                key = (W, H)
+                if key == self.scale_key and not force:
+                    self.applied_window_size = client
+                    return
+                self.boxcaps.set_property(
+                    "caps",
+                    Gst.Caps.from_string(
+                        f"video/x-raw,format=BGRx,width={W},height={H},pixel-aspect-ratio=1/1"
+                    ),
+                )
+                self.scale_key = key
+                self.applied_window_size = client
+                log(f"render fit (hw) -> window {W}x{H}")
+                return
             cw0, ch0 = self.content_size
             if cw0 <= 0 or ch0 <= 0:
                 return
@@ -589,7 +658,6 @@ class SmartPlayer:
             top = (H - ch) // 2
             bottom = H - ch - top
             key = (W, H, cw, ch, left, right, top, bottom)
-            client = (int(win_w), int(win_h))
             if key == self.scale_key and not force and self.scale_probe_id is None:
                 self.applied_window_size = client
                 return
@@ -723,7 +791,13 @@ class SmartPlayer:
 
     def on_bus_message(self, _bus, msg):
         mtype = msg.type
-        if mtype == Gst.MessageType.ERROR:
+        if mtype == Gst.MessageType.STATE_CHANGED:
+            if not self.playing_reported and msg.src == self.pipeline:
+                _old, new, _pending = msg.parse_state_changed()
+                if new == Gst.State.PLAYING:
+                    self.playing_reported = True
+                    log("pipeline playing")
+        elif mtype == Gst.MessageType.ERROR:
             err, debug = msg.parse_error()
             text = f"{err.message}" if err else "unknown error"
             low = text.lower()

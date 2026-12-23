@@ -5,6 +5,7 @@
 //! datagram socket and send plain-text commands.  Replies and (after `ATTACH`)
 //! events arrive on the same socket.
 
+use std::cell::{Cell, RefCell};
 use std::fs;
 use std::io;
 use std::os::unix::net::UnixDatagram;
@@ -14,10 +15,14 @@ use std::time::Duration;
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
+const RECV_BUF_LEN: usize = 65536;
+
 pub struct WpaCtrl {
     sock: UnixDatagram,
     server: PathBuf,
     local: PathBuf,
+    recv_buf: RefCell<Box<[u8]>>,
+    last_timeout: Cell<Option<Duration>>,
 }
 
 impl WpaCtrl {
@@ -43,19 +48,22 @@ impl WpaCtrl {
         let _ = fs::remove_file(&local);
 
         let sock = UnixDatagram::bind(&local)?;
-        sock.set_read_timeout(Some(Duration::from_secs(3)))?;
+        let initial_timeout = Duration::from_secs(3);
+        sock.set_read_timeout(Some(initial_timeout))?;
 
         Ok(Self {
             sock,
             server,
             local,
+            recv_buf: RefCell::new(vec![0u8; RECV_BUF_LEN].into_boxed_slice()),
+            last_timeout: Cell::new(Some(initial_timeout)),
         })
     }
 
     /// Send one command and return the raw reply (usually `OK\n` or `FAIL\n`).
     pub fn command(&self, cmd: &str) -> io::Result<String> {
         self.sock.send_to(cmd.as_bytes(), &self.server)?;
-        let mut buf = [0u8; 65536];
+        let mut buf = self.recv_buf.borrow_mut();
         let n = self.sock.recv(&mut buf)?;
         Ok(String::from_utf8_lossy(&buf[..n]).into_owned())
     }
@@ -83,8 +91,11 @@ impl WpaCtrl {
     /// Returns `Ok(None)` on timeout.  A datagram can contain more than one
     /// line; callers should split on newlines.
     pub fn recv_event(&self, timeout: Duration) -> io::Result<Option<String>> {
-        self.sock.set_read_timeout(Some(timeout))?;
-        let mut buf = [0u8; 65536];
+        if self.last_timeout.get() != Some(timeout) {
+            self.sock.set_read_timeout(Some(timeout))?;
+            self.last_timeout.set(Some(timeout));
+        }
+        let mut buf = self.recv_buf.borrow_mut();
         match self.sock.recv(&mut buf) {
             Ok(n) => Ok(Some(String::from_utf8_lossy(&buf[..n]).into_owned())),
             Err(e)
