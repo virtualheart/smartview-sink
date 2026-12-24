@@ -171,15 +171,26 @@ impl RtspSink {
     /// Connect to the WFD source's RTSP server (the source listens on TCP
     /// 7236; the sink is the TCP client) and retry until the phone accepts.
     pub fn start(peer_ip: &str, port: u16, tuning: Tuning) -> Result<Self, String> {
-        let addr: SocketAddr = (peer_ip, port)
+        Self::start_with_ports(peer_ip, port, port, tuning)
+    }
+
+    /// Connect to `rtsp_port` on the peer while advertising `rtp_port` as the
+    /// local UDP port for inbound RTP/MPEG-TS.
+    pub fn start_with_ports(
+        peer_ip: &str,
+        rtsp_port: u16,
+        rtp_port: u16,
+        tuning: Tuning,
+    ) -> Result<Self, String> {
+        let addr: SocketAddr = (peer_ip, rtsp_port)
             .to_socket_addrs()
-            .map_err(|e| format!("cannot resolve {peer_ip}:{port}: {e}"))?
+            .map_err(|e| format!("cannot resolve {peer_ip}:{rtsp_port}: {e}"))?
             .next()
-            .ok_or_else(|| format!("no address for {peer_ip}:{port}"))?;
+            .ok_or_else(|| format!("no address for {peer_ip}:{rtsp_port}"))?;
         let stop = Arc::new(AtomicBool::new(false));
         let stop_thread = Arc::clone(&stop);
-        logln!("[rtsp] sink will connect to phone RTSP at {addr} (RTP/UDP {port})");
-        let handle = thread::spawn(move || connect_loop(addr, stop_thread, port, tuning));
+        logln!("[rtsp] sink will connect to source RTSP at {addr} (RTP/UDP {rtp_port})");
+        let handle = thread::spawn(move || connect_loop(addr, stop_thread, rtp_port, tuning));
         Ok(Self {
             stop,
             handle: Some(handle),

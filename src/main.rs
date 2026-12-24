@@ -65,12 +65,14 @@ macro_rules! elogln {
     }};
 }
 
+mod lan;
 mod net;
 mod rtsp;
 mod wpa;
 
 use std::collections::HashMap;
 use std::env;
+use std::net::{IpAddr, Ipv4Addr};
 use std::process;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -103,6 +105,12 @@ extern "C" fn on_signal(_sig: i32) {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    P2p,
+    Lan,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum RolePref {
     Auto,
     Go,
@@ -120,6 +128,7 @@ impl RolePref {
 }
 
 struct Config {
+    mode: Mode,
     iface: String,
     name: String,
     role: RolePref,
@@ -127,12 +136,17 @@ struct Config {
     no_dhcp: bool,
     debug: Option<PathBuf>,
     channel: Option<u32>,
+    bind_ip: IpAddr,
+    mice_port: u16,
+    rtp_port: u16,
+    peer: Option<String>,
     tuning: Tuning,
 }
 
 impl Default for Config {
     fn default() -> Self {
         Self {
+            mode: Mode::P2p,
             iface: "p2p-dev-wlan0".to_string(),
             name: "Kali SmartView".to_string(),
             role: RolePref::Auto,
@@ -140,6 +154,10 @@ impl Default for Config {
             no_dhcp: false,
             debug: None,
             channel: None,
+            bind_ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            mice_port: lan::DEFAULT_MICE_PORT,
+            rtp_port: lan::DEFAULT_RTP_PORT,
+            peer: None,
             tuning: Tuning {
                 latency_ms: 50,
                 sync: false,
@@ -151,20 +169,29 @@ impl Default for Config {
 }
 
 fn usage() -> &'static str {
-    "smartview-sink — Wi-Fi Direct / Miracast sink (Smart View receiver), Milestone 1
+    "smartview-sink — Wi-Fi Direct / Miracast sink (Smart View receiver)
 
 USAGE:
-    sudo smartview-sink [OPTIONS]
+    sudo smartview-sink [OPTIONS]           # Wi-Fi Direct mode (Samsung Smart View)
+    smartview-sink --mode lan [OPTIONS]     # Normal Wi-Fi LAN mode (MS-MICE)
 
 OPTIONS:
-    --name <name>        Device name shown on the phone (default: Kali SmartView)
+    --mode <mode>        p2p | lan (default: p2p)
+                           p2p = Wi-Fi Direct (required for Samsung Smart View)
+                           lan = Normal Wi-Fi LAN via MS-MICE (no root needed;
+                                 for Windows Win+K / GNOME Network Displays)
+    --name <name>        Device name shown on the sender (default: Kali SmartView)
     --iface <iface>      wpa_supplicant P2P device interface (default: p2p-dev-wlan0)
-    --role <mode>        auto | go | client (default: auto)
+    --role <mode>        auto | go | client (default: auto, p2p mode)
                            auto   = become GO unless the phone uses GO intent 15
                            go     = always try to be the group owner (DHCP server)
                            client = let the phone be group owner (DHCP client)
     --subnet <a.b.c>     /24 subnet for GO mode (default: 192.168.173)
     --no-dhcp            Only form the Wi-Fi Direct group (no IP/DHCP setup)
+    --bind <ip>          Bind IP for LAN mode (default: 0.0.0.0)
+    --mice-port <port>   MS-MICE TCP port for LAN mode (default: 7250)
+    --rtp-port <port>    RTP/UDP receive port for LAN mode (default: 7236)
+    --peer <ip>          Connect directly to a WFD RTSP source on LAN (skips mDNS)
     --debug <file>       Write detailed logs (and a .pcap packet capture) to <file>
     --quality <q>        720p | 1080p | max (default: 720p)
     --decoder <mode>     auto | hw | sw (default: auto; VA-API hardware decode
@@ -176,8 +203,8 @@ OPTIONS:
     -h, --help           Show this help
 
 NOTES:
-    Run as root (sudo) for the IP address and DHCP setup.  Without root the
-    program still forms the P2P group but skips IP/DHCP.
+    Run as root (sudo) in p2p mode for IP address and DHCP setup.
+    LAN mode (--mode lan) does not require root.
 "
 }
 
@@ -189,6 +216,42 @@ fn parse_config() -> Result<Option<Config>, String> {
             "-h" | "--help" => {
                 print!("{}", usage());
                 return Ok(None);
+            }
+            "--mode" => {
+                let value = args.next().ok_or("--mode requires a value")?;
+                cfg.mode = match value.as_str() {
+                    "p2p" | "wifi-direct" => Mode::P2p,
+                    "lan" | "wifi" => Mode::Lan,
+                    other => return Err(format!("unknown mode '{other}' (expected p2p or lan)")),
+                };
+            }
+            "--bind" => {
+                let value = args.next().ok_or("--bind requires an IP address")?;
+                cfg.bind_ip = value
+                    .parse::<IpAddr>()
+                    .map_err(|_| format!("invalid --bind IP '{value}'"))?;
+            }
+            "--mice-port" => {
+                cfg.mice_port = args
+                    .next()
+                    .and_then(|v| v.parse::<u16>().ok())
+                    .filter(|&p| p > 0)
+                    .ok_or("--mice-port must be 1-65535")?;
+            }
+            "--rtp-port" => {
+                cfg.rtp_port = args
+                    .next()
+                    .and_then(|v| v.parse::<u16>().ok())
+                    .filter(|&p| p > 0)
+                    .ok_or("--rtp-port must be 1-65535")?;
+            }
+            "--peer" => {
+                let value = args.next().ok_or("--peer requires an IP address")?;
+                let value = value.trim().to_string();
+                if value.is_empty() {
+                    return Err("--peer must not be empty".to_string());
+                }
+                cfg.peer = Some(value);
             }
             "--name" => {
                 let value = args.next().ok_or("--name requires a value")?;
@@ -1529,6 +1592,16 @@ fn run(cfg: Config) -> Result<(), String> {
         init_debug_file(path)?;
         logln!("[debug] logging to {}", path.display());
         logln!("[debug] uid={} iface={} name={:?}", unsafe { geteuid() }, cfg.iface, cfg.name);
+    }
+    if cfg.mode == Mode::Lan {
+        return lan::run_lan(lan::LanConfig {
+            name: cfg.name,
+            bind_ip: cfg.bind_ip,
+            mice_port: cfg.mice_port,
+            rtp_port: cfg.rtp_port,
+            peer: cfg.peer,
+            tuning: cfg.tuning,
+        });
     }
     let mon = WpaCtrl::open(&cfg.iface).map_err(|e| e.to_string())?;
     let cmd = WpaCtrl::open(&cfg.iface).map_err(|e| e.to_string())?;

@@ -50,6 +50,10 @@ FONT_BOLD = ("DejaVu Sans", 10, "bold")
 FONT_TITLE = ("DejaVu Sans", 16, "bold")
 FONT_LOG = ("DejaVu Sans Mono", 9)
 
+MODE_CHOICES = [
+    ("Wi-Fi Direct (Samsung Smart View)", "p2p"),
+    ("Normal Wi-Fi LAN (MS-MICE)", "lan"),
+]
 ROLE_CHOICES = [
     ("Client — phone is GO (recommended)", "client"),
     ("Auto", "auto"),
@@ -63,6 +67,7 @@ DECODER_CHOICES = [
 ]
 CHANNEL_CHOICES = ["Auto (follow wlan0)"] + [str(i) for i in range(1, 14)]
 DEFAULT_SETTINGS = {
+    "mode": "p2p",
     "name": "Kali SmartView",
     "role": "client",
     "quality": "720p",
@@ -147,6 +152,7 @@ class SmartViewGui(tk.Tk):
 
         self.proc = None
         self.app_pid = None
+        self.active_mode = "p2p"
         self.sudo_password = None
         self.stopping = False
         self.running = False
@@ -169,6 +175,9 @@ class SmartViewGui(tk.Tk):
             return {}
 
     def _save_settings(self):
+        mode_value = dict((label, val) for label, val in MODE_CHOICES).get(
+            self.mode_var.get(), DEFAULT_SETTINGS["mode"]
+        )
         role_value = dict((label, val) for label, val in ROLE_CHOICES).get(
             self.role_var.get(), DEFAULT_SETTINGS["role"]
         )
@@ -176,6 +185,7 @@ class SmartViewGui(tk.Tk):
             self.decoder_var.get(), DEFAULT_SETTINGS["decoder"]
         )
         data = {
+            "mode": mode_value,
             "name": self.name_var.get().strip(),
             "role": role_value,
             "quality": self.quality_var.get(),
@@ -193,6 +203,12 @@ class SmartViewGui(tk.Tk):
             pass
 
     def _apply_settings(self, s):
+        mode = s.get("mode", DEFAULT_SETTINGS["mode"])
+        mode_label_to_val = {label: val for label, val in MODE_CHOICES}
+        if mode in mode_label_to_val:
+            mode = mode_label_to_val[mode]
+        mode_val_to_label = {val: label for label, val in MODE_CHOICES}
+        self.mode_var.set(mode_val_to_label.get(mode, MODE_CHOICES[0][0]))
         self.name_var.set(s.get("name", DEFAULT_SETTINGS["name"]))
         role = s.get("role", DEFAULT_SETTINGS["role"])
         # Accept both stored value ("client"/"auto"/"go") and older stored label.
@@ -218,6 +234,7 @@ class SmartViewGui(tk.Tk):
         channel = s.get("channel", DEFAULT_SETTINGS["channel"])
         self.channel_var.set(channel if channel in CHANNEL_CHOICES else DEFAULT_SETTINGS["channel"])
         self.debug_var.set(bool(s.get("debug", DEFAULT_SETTINGS["debug"])))
+        self._on_mode_changed()
         geom = s.get("geometry")
         if geom and re.match(r"^\d+x\d+\+-?\d+\+-?\d+$", geom):
             # only apply size, keep default position centered-ish
@@ -357,7 +374,18 @@ class SmartViewGui(tk.Tk):
         cfg.pack(fill="x")
         tk.Label(cfg, text="CAST SETTINGS", bg=CARD, fg=MUTED, font=("DejaVu Sans", 8, "bold")).pack(anchor="w", pady=(0, 8))
 
-        self._field_label(cfg, "Device name on phone")
+        self._field_label(cfg, "Connection mode")
+        self.mode_var = tk.StringVar()
+        self.mode_box = ttk.Combobox(
+            cfg,
+            textvariable=self.mode_var,
+            values=[m[0] for m in MODE_CHOICES],
+            state="readonly",
+        )
+        self.mode_box.pack(fill="x", pady=(0, 10))
+        self.mode_box.bind("<<ComboboxSelected>>", lambda _e: self._on_mode_changed())
+
+        self._field_label(cfg, "Device name on sender")
         self.name_var = tk.StringVar()
         self.name_entry = ttk.Entry(cfg, textvariable=self.name_var)
         self.name_entry.pack(fill="x", pady=(0, 10))
@@ -495,6 +523,34 @@ class SmartViewGui(tk.Tk):
     def _field_label(self, parent, text):
         tk.Label(parent, text=text, bg=CARD, fg=FG, font=FONT_SMALL).pack(anchor="w", pady=(0, 3))
 
+    def _selected_mode(self):
+        return dict((label, val) for label, val in MODE_CHOICES).get(
+            self.mode_var.get(), "p2p"
+        )
+
+    def _on_mode_changed(self):
+        mode = self._selected_mode()
+        if mode == "lan":
+            self.hint.config(
+                text=(
+                    "LAN mode uses MS-MICE (no sudo; Windows Win+K / GNOME\n"
+                    "Network Displays). Samsung Smart View requires Wi-Fi Direct."
+                )
+            )
+            if not self.running:
+                self.role_box.configure(state="disabled")
+                self.channel_box.configure(state="disabled")
+        else:
+            self.hint.config(
+                text=(
+                    "Start asks for your sudo password.  On the phone open\n"
+                    "Smart View / Wireless display and pick the device name."
+                )
+            )
+            if not self.running:
+                self.role_box.configure(state="readonly")
+                self.channel_box.configure(state="readonly")
+
     def _on_latency(self, value):
         val = int(round(float(value) / 5.0) * 5)
         val = max(20, min(300, val))
@@ -557,7 +613,13 @@ class SmartViewGui(tk.Tk):
                 self._set_status("Waiting for phone…", AMBER)
         elif "ready on" in line and self.running:
             self._set_status("Advertising — pick device on phone", ACCENT)
+        elif "MS-MICE listener ready" in line and self.running:
+            self._set_status("LAN listening (MS-MICE)", ACCENT)
+        elif "MS-MICE SOURCE_READY" in line:
+            self._set_status("LAN source connecting…", AMBER)
         elif "stopped; wpa_supplicant runtime settings restored" in line:
+            self._set_status("Stopped", MUTED)
+        elif "[lan] stopped" in line:
             self._set_status("Stopped", MUTED)
 
     def _poll_log(self):
@@ -578,18 +640,23 @@ class SmartViewGui(tk.Tk):
 
     # ---------- process ----------
     def _build_args(self):
+        mode = self._selected_mode()
         args = [
+            "--mode", mode,
             "--name", self.name_var.get().strip() or "Kali SmartView",
-            "--role", dict((label, val) for label, val in ROLE_CHOICES).get(self.role_var.get(), "client"),
             "--quality", self.quality_var.get() or "720p",
             "--decoder", dict((label, val) for label, val in DECODER_CHOICES).get(self.decoder_var.get(), "auto"),
             "--latency", str(int(round(self.latency_scale.get() / 5.0) * 5)),
         ]
         if self.sync_var.get():
             args.append("--sync")
-        channel = self.channel_var.get()
-        if channel.isdigit():
-            args.extend(["--channel", channel])
+        if mode == "p2p":
+            args.extend([
+                "--role", dict((label, val) for label, val in ROLE_CHOICES).get(self.role_var.get(), "client"),
+            ])
+            channel = self.channel_var.get()
+            if channel.isdigit():
+                args.extend(["--channel", channel])
         if self.debug_var.get():
             DEFAULT_DEBUG_LOG.parent.mkdir(parents=True, exist_ok=True)
             args.extend(["--debug", str(DEFAULT_DEBUG_LOG)])
@@ -626,12 +693,25 @@ class SmartViewGui(tk.Tk):
     def _set_running_ui(self, running):
         self.running = running
         state = "normal" if not running else "disabled"
-        for w in (self.name_entry, self.role_box, self.quality_box, self.channel_box,
-                  self.decoder_box, self.latency_scale, self.debug_check):
+        combo_state = "readonly" if not running else "disabled"
+        for w in (self.mode_box, self.quality_box, self.decoder_box):
+            try:
+                w.configure(state=combo_state)
+            except Exception:
+                pass
+        for w in (self.name_entry, self.latency_scale, self.debug_check):
             try:
                 w.configure(state=state)
             except Exception:
                 pass
+        if running:
+            for w in (self.role_box, self.channel_box):
+                try:
+                    w.configure(state="disabled")
+                except Exception:
+                    pass
+        else:
+            self._on_mode_changed()
         self.start_btn.configure(state="disabled" if running else "normal")
         self.stop_btn.configure(state="normal" if running else "disabled")
 
@@ -650,6 +730,10 @@ class SmartViewGui(tk.Tk):
                 parent=self,
             )
             return
+        if self._selected_mode() == "lan":
+            self._launch_sink()
+            return
+
         self.start_btn.configure(state="disabled")
         self._set_status("Authenticating…", AMBER)
         candidate = self.sudo_password
@@ -682,6 +766,10 @@ class SmartViewGui(tk.Tk):
             self._auth_and_launch(pw)
 
     def _auth_and_launch(self, pw):
+        if self._selected_mode() == "lan":
+            self._launch_sink()
+            return
+
         self.start_btn.configure(state="disabled")
         self._set_status("Authenticating…", AMBER)
 
@@ -712,14 +800,19 @@ class SmartViewGui(tk.Tk):
             messagebox.showerror(APP_NAME, f"Invalid settings: {e}", parent=self)
             return
 
-        cmd = ["sudo", "-S", "-p", "", str(SINK_BIN)] + args
+        mode = self._selected_mode()
+        self.active_mode = mode
+        if mode == "lan":
+            cmd = [str(SINK_BIN)] + args
+        else:
+            cmd = ["sudo", "-S", "-p", "", str(SINK_BIN)] + args
         self._append_log("$ " + " ".join(cmd))
         self.stopping = False
         self.app_pid = None
         try:
             self.proc = subprocess.Popen(
                 cmd,
-                stdin=subprocess.PIPE,
+                stdin=subprocess.PIPE if mode == "p2p" else subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,
@@ -727,11 +820,14 @@ class SmartViewGui(tk.Tk):
                 cwd=str(SINK_DIR),
                 env=os.environ.copy(),
             )
-            try:
-                self.proc.stdin.write(self.sudo_password + "\n")
-                self.proc.stdin.flush()
-            except Exception:
-                pass
+            if mode == "p2p":
+                try:
+                    self.proc.stdin.write(self.sudo_password + "\n")
+                    self.proc.stdin.flush()
+                except Exception:
+                    pass
+            else:
+                self.app_pid = self.proc.pid
         except Exception as e:
             messagebox.showerror(APP_NAME, f"Could not start smartview-sink:\n{e}", parent=self)
             return
@@ -740,7 +836,8 @@ class SmartViewGui(tk.Tk):
         self._set_status("Starting…", ACCENT)
         t = threading.Thread(target=self._reader, args=(self.proc,), daemon=True)
         t.start()
-        threading.Thread(target=self._find_app_pid, args=(self.proc.pid,), daemon=True).start()
+        if mode == "p2p":
+            threading.Thread(target=self._find_app_pid, args=(self.proc.pid,), daemon=True).start()
 
     def _reader(self, proc):
         try:
@@ -795,6 +892,22 @@ class SmartViewGui(tk.Tk):
         threading.Thread(target=self._stop_worker, args=(on_close,), daemon=True).start()
 
     def _stop_worker(self, on_close=None):
+        if self.active_mode == "lan":
+            if self.proc is not None and self.proc.poll() is None:
+                try:
+                    self.proc.send_signal(signal.SIGINT)
+                except Exception:
+                    pass
+                deadline = time.time() + 3.0
+                while time.time() < deadline:
+                    if self.proc is None or self.proc.poll() is not None:
+                        return
+                    time.sleep(0.1)
+                try:
+                    self.proc.kill()
+                except Exception:
+                    pass
+            return
         pid = self.app_pid
         wait = 0.0
         while pid is None and wait < 1.0:
@@ -860,6 +973,18 @@ class SmartViewGui(tk.Tk):
             if not messagebox.askyesno(APP_NAME, "Casting is active. Stop the sink and exit?", parent=self):
                 return
             self._save_settings()
+            if self.active_mode == "lan":
+                if self.proc is not None and self.proc.poll() is None:
+                    try:
+                        self.proc.send_signal(signal.SIGINT)
+                        self.proc.wait(timeout=3.0)
+                    except Exception:
+                        try:
+                            self.proc.kill()
+                        except Exception:
+                            pass
+                self.destroy()
+                return
             pid = self.app_pid
             if pid is None and self.proc is not None:
                 # wait briefly for pid discovery
