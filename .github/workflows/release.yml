@@ -21,18 +21,21 @@ jobs:
 
       - name: Package
         run: |
-          mkdir -p dist/bundle/scripts
-          cp target/release/smartview-sink dist/bundle/
-          cp scripts/gst-smart-player.py dist/bundle/scripts/
-          cp README.md requirements.txt dist/bundle/
+          rm -rf build dist
+          mkdir -p build/bundle/scripts dist
+          cp target/release/smartview-sink build/bundle/
+          cp scripts/gst-smart-player.py build/bundle/scripts/
+          cp README.md requirements.txt build/bundle/
           tar -czf dist/smartview-sink-linux-x86_64.tar.gz \
-            -C dist/bundle smartview-sink scripts README.md requirements.txt
+            -C build/bundle smartview-sink scripts README.md requirements.txt
           (cd dist && sha256sum smartview-sink-linux-x86_64.tar.gz > SHA256SUMS-linux)
 
       - uses: actions/upload-artifact@v4
         with:
           name: linux-x86_64
-          path: dist/*
+          path: |
+            dist/smartview-sink-linux-x86_64.tar.gz
+            dist/SHA256SUMS-linux
 
   windows-x86_64:
     name: Windows x86_64
