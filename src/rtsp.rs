@@ -8,11 +8,17 @@
 //! `gst-launch-1.0`.
 
 use std::collections::HashMap;
+#[cfg(unix)]
 use std::env;
 use std::io::{self, Read, Write};
-use std::net::{SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
+#[cfg(unix)]
+use std::net::{SocketAddr, ToSocketAddrs};
+use std::net::{TcpStream, UdpSocket};
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
+#[cfg(unix)]
 use std::os::unix::io::AsRawFd;
+#[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -21,11 +27,15 @@ use std::sync::{Arc, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
 const SOL_SOCKET: i32 = 1;
+#[cfg(unix)]
 const SO_RCVBUF: i32 = 8;
+#[cfg(unix)]
 const SIGTERM: i32 = 15;
 const UDP_SNIFF_RCVBUF: i32 = 4 * 1024 * 1024;
 
+#[cfg(unix)]
 extern "C" {
     fn kill(pid: i32, sig: i32) -> i32;
     fn setsockopt(
@@ -37,6 +47,7 @@ extern "C" {
     ) -> i32;
 }
 
+#[cfg(unix)]
 fn set_udp_rcvbuf(sock: &UdpSocket, bytes: i32) {
     unsafe {
         let _ = setsockopt(
@@ -47,6 +58,11 @@ fn set_udp_rcvbuf(sock: &UdpSocket, bytes: i32) {
             std::mem::size_of::<i32>() as u32,
         );
     }
+}
+
+#[cfg(not(unix))]
+fn set_udp_rcvbuf(_sock: &UdpSocket, _bytes: i32) {
+    // Windows uses an OS-selected UDP receive buffer for the first milestone.
 }
 
 fn interruptible_sleep(stop: &AtomicBool, total: Duration) {
@@ -162,11 +178,13 @@ pub(crate) fn take_disconnect_request() -> bool {
     SESSION_DISCONNECT.swap(false, Ordering::SeqCst)
 }
 
+#[cfg(unix)]
 pub struct RtspSink {
     stop: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
 }
 
+#[cfg(unix)]
 impl RtspSink {
     /// Connect to the WFD source's RTSP server (the source listens on TCP
     /// 7236; the sink is the TCP client) and retry until the phone accepts.
@@ -187,6 +205,7 @@ impl RtspSink {
     }
 }
 
+#[cfg(unix)]
 impl Drop for RtspSink {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
@@ -196,6 +215,7 @@ impl Drop for RtspSink {
     }
 }
 
+#[cfg(unix)]
 fn connect_loop(addr: SocketAddr, stop: Arc<AtomicBool>, port: u16, tuning: Tuning) {
     let mut failures: u32 = 0;
     let mut last_log: Option<std::time::Instant> = None;
@@ -376,7 +396,7 @@ impl ConnState {
     }
 }
 
-fn serve_connection(mut stream: TcpStream, stop: &AtomicBool, port: u16, tuning: Tuning) {
+pub(crate) fn serve_connection(mut stream: TcpStream, stop: &AtomicBool, port: u16, tuning: Tuning) {
     let mut state = ConnState::new(port, tuning);
     let mut buf: Vec<u8> = Vec::with_capacity(4096);
     let mut tmp = [0u8; 4096];
@@ -782,6 +802,55 @@ fn parameter_value(key: &str, rtp_port: u16, quality: Quality) -> Option<String>
     Some(value)
 }
 
+/// On Windows the stock `gst-launch-1.0` player creates its own top-level
+/// video window but does not report a window-close event to us.  Watch the
+/// child's visible window so closing it still disconnects only this session.
+#[cfg(windows)]
+fn child_has_video_window(pid: u32) -> bool {
+    use windows::core::BOOL;
+    use windows::Win32::Foundation::{HWND, LPARAM, RECT};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowRect, GetWindowThreadProcessId, IsWindowVisible,
+    };
+
+    struct Search {
+        pid: u32,
+        found: bool,
+    }
+    unsafe extern "system" fn callback(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let search = &mut *(lparam.0 as *mut Search);
+        let mut window_pid = 0u32;
+        unsafe {
+            GetWindowThreadProcessId(hwnd, Some(&mut window_pid));
+            if window_pid == search.pid && IsWindowVisible(hwnd).as_bool() {
+                let mut rect = RECT::default();
+                if GetWindowRect(hwnd, &mut rect).is_ok()
+                    && rect.right - rect.left > 40
+                    && rect.bottom - rect.top > 40
+                {
+                    search.found = true;
+                    return BOOL(0);
+                }
+            }
+        }
+        BOOL(1)
+    }
+
+    let mut search = Search { pid, found: false };
+    unsafe {
+        let _ = EnumWindows(
+            Some(callback),
+            LPARAM((&mut search as *mut Search) as isize),
+        );
+    }
+    search.found
+}
+
+#[cfg(windows)]
+fn player_window_closed(pid: u32, seen: bool) -> bool {
+    seen && !child_has_video_window(pid)
+}
+
 struct Player {
     need_idr: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
@@ -928,6 +997,12 @@ fn sniff_program_pids(port: u16, stop: &AtomicBool) -> (Option<u16>, Option<u16>
     (video, audio)
 }
 
+#[cfg(windows)]
+fn player_helper_path() -> Option<std::path::PathBuf> {
+    None
+}
+
+#[cfg(unix)]
 fn player_helper_path() -> Option<std::path::PathBuf> {
     if let Some(path) = env::var_os("SMARTVIEW_PLAYER_HELPER") {
         let path = std::path::PathBuf::from(path);
@@ -1043,6 +1118,7 @@ fn build_player_command(
     configure_player_env(cmd)
 }
 
+#[cfg(unix)]
 fn configure_player_env(mut cmd: Command) -> Command {
     // When the sink runs under sudo, make sure GStreamer can open the
     // desktop user's X display so the video window appears automatically.
@@ -1129,6 +1205,12 @@ fn configure_player_env(mut cmd: Command) -> Command {
     cmd
 }
 
+#[cfg(windows)]
+fn configure_player_env(cmd: Command) -> Command {
+    // On Windows GStreamer uses the current user's desktop and audio session.
+    cmd
+}
+
 impl Player {
     fn start(port: u16, tuning: Tuning) -> Result<Self, String> {
         let need_idr = Arc::new(AtomicBool::new(false));
@@ -1161,6 +1243,7 @@ impl Player {
             let mut quick_failures = 0u32;
             loop {
             let mut cmd = build_player_command(port, video_pid, audio_pid, tuning, active_backend);
+            #[cfg(unix)]
             crate::net::die_with_parent(&mut cmd);
             let window_closed = Arc::new(AtomicBool::new(false));
             let window_closed_reader = Arc::clone(&window_closed);
@@ -1207,6 +1290,10 @@ impl Player {
             }
             let spawned_at = Instant::now();
             let mut checked = false;
+            #[cfg(windows)]
+            let mut video_window_seen = false;
+            #[cfg(windows)]
+            let mut video_window_missing_since: Option<Instant> = None;
             if let Some(stderr) = child.stderr.take() {
                 thread::spawn(move || {
                     use std::io::BufRead;
@@ -1233,8 +1320,13 @@ impl Player {
                 if stop_thread.load(Ordering::SeqCst) {
                     // Ask the helper to shut down cleanly so VA-API/DRM/X11
                     // resources are released before falling back to SIGKILL.
+                    #[cfg(unix)]
                     unsafe {
                         kill(child.id() as i32, SIGTERM);
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        let _ = child.kill();
                     }
                     let deadline = Instant::now() + Duration::from_millis(500);
                     loop {
@@ -1254,10 +1346,20 @@ impl Player {
                 }
                 match child.try_wait() {
                     Ok(Some(status)) => {
-                        // Exit code 42 is the helper telling us the user
+                        // Exit code 42 is the Linux helper telling us the user
                         // closed the video window.  The stderr marker also
                         // covers a race where it is read after process exit.
-                        if window_closed.load(Ordering::SeqCst) || status.code() == Some(42) {
+                        // On Windows the player window disappearing is the
+                        // signal, since gst-launch does not emit exit code 42.
+                        #[cfg(windows)]
+                        let desktop_window_closed =
+                            player_window_closed(pid, video_window_seen);
+                        #[cfg(not(windows))]
+                        let desktop_window_closed = false;
+                        if window_closed.load(Ordering::SeqCst)
+                            || status.code() == Some(42)
+                            || desktop_window_closed
+                        {
                             user_closed = true;
                             logln!("[gst] video window closed by user");
                         } else if !stop_thread.load(Ordering::SeqCst) {
@@ -1270,6 +1372,29 @@ impl Player {
                         break;
                     }
                     Ok(None) => {
+                        #[cfg(windows)]
+                        {
+                            let now = Instant::now();
+                            if child_has_video_window(pid) {
+                                video_window_seen = true;
+                                video_window_missing_since = None;
+                            } else if video_window_seen {
+                                let missing_since =
+                                    *video_window_missing_since.get_or_insert(now);
+                                // Give the video sink a moment to recreate its
+                                // window during a pipeline state change before
+                                // treating the window as closed by the user.
+                                if now.duration_since(missing_since)
+                                    >= Duration::from_millis(750)
+                                {
+                                    logln!("[gst] video window was closed by user; stopping player");
+                                    window_closed.store(true, Ordering::SeqCst);
+                                    let _ = child.kill();
+                                    let _ = child.wait();
+                                    break;
+                                }
+                            }
+                        }
                         if !idr_requested
                             && (player_ready.load(Ordering::SeqCst)
                                 || spawned_at.elapsed() >= Duration::from_millis(350))

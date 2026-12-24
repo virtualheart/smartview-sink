@@ -2,9 +2,28 @@
 name = "smartview-sink"
 version = "0.1.0"
 edition = "2021"
-description = "Minimal Miracast / Samsung Smart View sink for Linux (Milestone 1: Wi-Fi Direct + DHCP)"
+description = "Minimal Miracast / Samsung Smart View sink for Linux and Windows"
 
 [dependencies]
+
+[target.'cfg(windows)'.dependencies]
+# Windows-only WinRT bindings for Wi-Fi Direct / Miracast advertisement and
+# connection handling.  The Linux core stays dependency-free.
+windows = { version = "0.62", features = [
+    "Devices_WiFiDirect",
+    "Devices_Enumeration",
+    "Foundation",
+    "Foundation_Collections",
+    "Networking",
+    "Networking_Sockets",
+    "Win32_Foundation",
+    "Win32_System_LibraryLoader",
+    "Win32_System_WinRT",
+    "Win32_System_Console",
+    "Win32_UI_WindowsAndMessaging",
+] }
+windows-future = "0.3"
+socket2 = "0.6"
 
 [profile.release]
 opt-level = 2

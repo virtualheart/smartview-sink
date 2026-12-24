@@ -2,14 +2,14 @@
 
 Low-memory Rust Miracast / Wi-Fi Direct sink for Android Smart View.
 
-- `src/` — current Rust implementation (std only, no external crates)
+- `src/` — current Rust implementation (`src/linux.rs` is the Linux backend; the `windows` branch adds `src/windows.rs`)
 - `org_src/` — original reference source (kept locally, ignored by git)
 - `scripts/` — NetworkManager/P2P helper scripts and `gst-smart-player.py` playback window helper
 - `gui/` — Tkinter desktop front-end (`gui/smartview-sink-gui`)
 
 ## Dependencies
 
-There are **no Rust crate dependencies** (`Cargo.toml` uses `std` only). System packages are listed in `requirements.txt`.
+The Linux build has **no Rust crate dependencies** (`Cargo.toml` uses `std` only on Linux). System packages are listed in `requirements.txt`. The Windows target uses a small set of target-specific crates (`windows`, `windows-future`, `socket2`) declared under `[target.'cfg(windows)'.dependencies]`.
 
 Update package lists first:
 
@@ -83,6 +83,45 @@ or launch the GUI as normal user:
 Closing the video playback window disconnects only the current cast session;
 the sink process stays running and advertises again for the next phone
 connection. Press `Ctrl+C` (or stop it from the GUI) to stop the sink itself.
+
+## Windows (experimental port)
+
+The `windows` branch adds a native Windows backend. It advertises as a Miracast
+sink through Windows Wi-Fi Direct (`WiFiDirectAdvertisementPublisher` plus the
+Windows Miracast WFD provider entry points in `wlanapi.dll`), connects to the
+phone without wpa_supplicant, DHCP scripts or root, and reuses the RTSP/RTP
+core with GStreamer (`gst-launch-1.0`) playback. The phone shows the Windows
+computer name, so `--name` and the other Linux-only options are ignored with a
+warning.
+
+**Status:** compile-checked for `x86_64-pc-windows-gnu`; not yet verified on a
+real Windows PC/phone. The Tkinter GUI under `gui/` is Linux-only for now.
+
+Requirements:
+- Windows 10 1903+ x64 with Wi-Fi enabled and a Wi-Fi Direct-capable adapter/driver.
+- GStreamer 64-bit runtime installed, with `gst-launch-1.0.exe` and `gst-inspect-1.0.exe` on `PATH`, including the base/good/bad/libav plugins (`udpsrc`, `rtpjitterbuffer`, `rtpmp2tdepay`, `tsdemux`, `h264parse`, `avdec_h264`, `avdec_aac`, `audioconvert`, `autoaudiosink`, `autovideosink`).
+- Close Windows Wireless Display and any other Miracast receiver before starting.
+- Allow `smartview-sink.exe` through Windows Defender Firewall when prompted (TCP 7236 for RTSP, UDP 7236 for RTP/MPEG-TS).
+
+Build and run on Windows (PowerShell):
+
+```powershell
+cargo build --release
+.\target\release\smartview-sink.exe --debug out.txt
+```
+
+Cross-check the Windows target from Linux without hardware:
+
+```bash
+cargo check --target x86_64-pc-windows-gnu
+```
+
+Current Windows limitations: decoding uses the software `avdec_h264` path
+(`--decoder` is accepted but the VA-API probe is Linux-only); the Linux
+smart-crop/window-fit helper is not available, so playback uses
+`autovideosink` directly; `--debug` writes a detailed log but not a `.pcap` yet;
+closing the GStreamer video window is detected in Rust and disconnects only the
+current cast session.
 
 ## git history
 
