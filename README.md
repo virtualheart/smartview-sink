@@ -68,6 +68,12 @@ grep -vE '^\s*(#|$)' requirements.txt | xargs sudo apt install -y
 cargo build --release
 ```
 
+Prebuilt binaries for Linux and Windows are attached to
+[GitHub Releases](https://github.com/virtualheart/smartview-sink/releases).
+Pushing a `v*` tag (for example `git tag v0.1.0 && git push origin v0.1.0`)
+runs `.github/workflows/release.yml`, which builds both targets and publishes
+the release automatically.
+
 ## Run
 
 ```bash
