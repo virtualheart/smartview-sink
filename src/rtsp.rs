@@ -1011,9 +1011,30 @@ fn player_helper_path() -> Option<std::path::PathBuf> {
         }
     }
     let exe = env::current_exe().ok()?;
-    let repo = exe.parent()?.parent()?.parent()?;
-    let helper = repo.join("scripts").join("gst-smart-player.py");
-    helper.is_file().then_some(helper)
+    let exe_dir = exe.parent()?;
+    // Release archive layout: <dir>/smartview-sink + <dir>/scripts/...,
+    // FHS layout: <prefix>/bin/smartview-sink + <prefix>/scripts/...,
+    // source-tree layout: target/release/smartview-sink + repo/scripts/...
+    [
+        exe_dir.join("scripts").join("gst-smart-player.py"),
+        exe_dir.join("gst-smart-player.py"),
+        exe_dir.join("..").join("scripts").join("gst-smart-player.py"),
+        exe_dir.join("..").join("..").join("scripts").join("gst-smart-player.py"),
+    ]
+    .into_iter()
+    .find(|helper| helper.is_file())
+}
+
+#[cfg(unix)]
+fn warn_missing_helper_once() {
+    use std::sync::Once;
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        eprintln!(
+            "smartview-sink: warning: scripts/gst-smart-player.py not found; \
+             falling back to plain gst-launch-1.0 (no smart crop, auto-fit, or resize letterboxing)"
+        );
+    });
 }
 
 fn build_player_command(
@@ -1040,6 +1061,10 @@ fn build_player_command(
     // the jitter buffer instead of adding a fixed 100 ms on top.
     let ts_latency = (tuning.latency_ms / 2).clamp(10, 200);
     let helper = player_helper_path();
+    #[cfg(unix)]
+    if helper.is_none() {
+        warn_missing_helper_once();
+    }
     // ximagesink renders correctly on radeonsi/Xfce, but on its own it does
     // not scale a frame when the window is resized.  When VA-API hardware
     // decoding + post-processing are available, `vapostproc add-borders=true`

@@ -70,6 +70,12 @@ cargo build --release
 
 Prebuilt binaries for Linux and Windows are attached to
 [GitHub Releases](https://github.com/virtualheart/smartview-sink/releases).
+Extract the whole Linux archive: it contains `smartview-sink` plus
+`scripts/gst-smart-player.py`, which provides smart crop, window auto-fit and
+resize letterboxing. Without that helper the binary falls back to plain
+`gst-launch-1.0` with `autovideosink` (the resize "side blocks" behavior).
+The Windows build currently uses plain `gst-launch-1.0` + `autovideosink`
+only and has no smart-crop/letterbox helper yet.
 Pushing a `v*` tag (for example `git tag v0.1.0 && git push origin v0.1.0`)
 runs `.github/workflows/release.yml`, which builds both targets and publishes
 the release automatically.
