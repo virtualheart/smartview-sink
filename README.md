@@ -96,6 +96,34 @@ Closing the video playback window disconnects only the current cast session;
 the sink process stays running and advertises again for the next phone
 connection. Press `Ctrl+C` (or stop it from the GUI) to stop the sink itself.
 
+## Screenshots
+
+![SmartView Sink GUI advertising as a Wi-Fi Direct sink](screenshot/1.png)
+
+*GUI while advertising as a Wi-Fi Direct sink.*
+
+![Android screen mirrored to the Linux desktop](screenshot/2.png)
+
+*Android screen mirrored to the Linux desktop.*
+
+![VA-API playback window and sink log](screenshot/3.png)
+
+*Playback window using the VA-API smart player, with the sink log behind it.*
+
+<table>
+  <tr>
+    <td width="50%"><img src="screenshot/4.png" alt="Android Smart View device picker showing Kali SmartView" width="320"></td>
+    <td width="50%"><img src="screenshot/6.png" alt="Android notification shade showing Connected to Kali SmartView" width="320"></td>
+  </tr>
+  <tr>
+    <td>Android Smart View device picker.</td>
+    <td>Phone connected to the sink.</td>
+  </tr>
+</table>
+
+Sensitive identifiers in the screenshots (P2P MAC address, Wi-Fi SSID, local
+username and unrelated terminal history) have been redacted.
+
 ## Windows (experimental port)
 
 The `windows` branch adds a native Windows backend. It advertises as a Miracast
