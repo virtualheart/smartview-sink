@@ -62,6 +62,7 @@ impl Default for Config {
                 sync: false,
                 quality: Quality::P720,
                 decoder: Decoder::Auto,
+                audio_only: false,
             },
         }
     }
@@ -80,6 +81,7 @@ OPTIONS:
     --latency <ms>       Jitter buffer, 20-2000 (default: 50)
     --sync               Sync video/audio to the pipeline clock
     --no-sync            Show frames on arrival (default)
+    --audio-only         Play AAC audio only; skip video decoding and the video window
     -h, --help           Show this help
 
 Linux-only options (--name, --iface, --role, --subnet, --no-dhcp, --channel)
@@ -90,7 +92,8 @@ NOTES:
     Requires Windows 10 1903+ x64 with Wi-Fi Direct support and GStreamer
     (gst-launch-1.0 with autovideosink, tsdemux, avdec_h264 and avdec_aac)
     installed on PATH.
-    Close the video window to disconnect only the current cast session.
+    Close the video window to disconnect only the current cast session
+    (unless --audio-only is used; then stop casting on the phone).
 "
 }
 
@@ -137,6 +140,7 @@ fn parse_config() -> Result<Option<Config>, String> {
             }
             "--sync" => cfg.tuning.sync = true,
             "--no-sync" => cfg.tuning.sync = false,
+            "--audio-only" => cfg.tuning.audio_only = true,
             "--no-dhcp" => {}
             "--iface" | "--role" | "--subnet" | "--channel" => {
                 let option = arg.clone();
@@ -439,6 +443,7 @@ pub(crate) fn main() {
 }
 
 fn run(cfg: Config) -> Result<(), String> {
+    let audio_only = cfg.tuning.audio_only;
     let _apartment = Apartment::new()?;
     let guard = TcpListener::bind(("0.0.0.0", WFD_PORT)).map_err(|e| {
         format!(
@@ -486,9 +491,15 @@ fn run(cfg: Config) -> Result<(), String> {
     let result = (|| -> Result<(), String> {
         advertise.start()?;
         logln!("[win] Windows-native Miracast advertisement is active");
-        logln!(
-            "[smartview] sink ready on Windows (phone sees this PC's name; close video window = disconnect session; Ctrl+C = stop)"
-        );
+        if audio_only {
+            logln!(
+                "[smartview] sink ready on Windows (phone sees this PC's name; audio-only mode, stop casting on the phone = disconnect; Ctrl+C = stop)"
+            );
+        } else {
+            logln!(
+                "[smartview] sink ready on Windows (phone sees this PC's name; close video window = disconnect session; Ctrl+C = stop)"
+            );
+        }
         while !STOP.load(Ordering::SeqCst) {
             let request = match request_rx.recv_timeout(Duration::from_millis(150)) {
                 Ok(request) => request,

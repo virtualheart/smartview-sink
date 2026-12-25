@@ -80,6 +80,7 @@ impl Default for Config {
                 sync: false,
                 quality: Quality::P720,
                 decoder: Decoder::Auto,
+                audio_only: false,
             },
         }
     }
@@ -104,6 +105,7 @@ OPTIONS:
     --quality <q>        720p | 1080p | max (default: 720p)
     --decoder <mode>     auto | hw | sw (default: auto; VA-API hardware decode
                            when available, with automatic software fallback)
+    --audio-only         Play AAC audio only; skip video decoding and the video window
     --latency <ms>       Jitter buffer, 20-2000 (default: 50)
     --sync               Sync video/audio to the pipeline clock (adds latency)
     --no-sync            Show frames on arrival, without audio/video sync (default)
@@ -179,6 +181,7 @@ fn parse_config() -> Result<Option<Config>, String> {
                     _ => return Err("--decoder must be auto, hw or sw".to_string()),
                 };
             }
+            "--audio-only" => cfg.tuning.audio_only = true,
             "--latency" => {
                 cfg.tuning.latency_ms = args
                     .next()
@@ -1526,6 +1529,11 @@ fn run(cfg: Config) -> Result<(), String> {
         if cfg.no_dhcp { "off" } else { "on" }
     );
     logln!("[smartview] on the phone: open Smart View / Wireless display and select '{}'", cfg.name);
+    if cfg.tuning.audio_only {
+        logln!(
+            "[smartview] audio-only mode: no video window; stop casting on the phone or press Ctrl+C to stop"
+        );
+    }
     logln!("[smartview] press Ctrl+C to stop");
 
     let mut app = App {

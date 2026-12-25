@@ -16,7 +16,7 @@ The GUI runs as your normal desktop user (`smk`). Pressing **Start Casting** ask
 
 - Device name, Wi-Fi Direct role (`client` recommended on QCA9377, `auto`, `go`)
 - Quality (`720p`, `1080p`, `max`), channel (`Auto` or 1–13), jitter-buffer latency slider (20–300 ms)
-- Optional A/V sync and debug capture (`smartview-sink/temp/gui-debug.txt` + `.pcap`)
+- Optional A/V sync, audio-only playback (no video window), and debug capture (`smartview-sink/temp/gui-debug.txt` + `.pcap`)
 - Live color-coded log, status indicator, save/clear log
 - **Settings → Reset Settings to Defaults**
 - **Help → About SmartView Sink**

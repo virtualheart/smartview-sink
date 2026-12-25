@@ -166,6 +166,8 @@ pub struct Tuning {
     pub sync: bool,
     pub quality: Quality,
     pub decoder: Decoder,
+    /// Play the AAC audio stream only; skip video decoding and the video window.
+    pub audio_only: bool,
 }
 const WFD_AUDIO_CODECS: &str = "AAC 00000007 00";
 
@@ -416,7 +418,7 @@ pub(crate) fn serve_connection(mut stream: TcpStream, stop: &AtomicBool, port: u
         if state.closing {
             break;
         }
-        if state.player.is_some() {
+        if state.player.is_some() && !state.tuning.audio_only {
             // With loss low again, refresh every 5 s instead of every 2 s so
             // keyframe bursts do not add load to the shared radio.
             let refresh_due = last_idr.is_none_or(|t| t.elapsed() >= Duration::from_secs(5));
@@ -878,7 +880,11 @@ fn rtp_payload_offset(packet: &[u8]) -> usize {
     hdr
 }
 
-fn sniff_program_pids(port: u16, stop: &AtomicBool) -> (Option<u16>, Option<u16>) {
+fn sniff_program_pids(
+    port: u16,
+    stop: &AtomicBool,
+    audio_only: bool,
+) -> (Option<u16>, Option<u16>) {
     let sock = match UdpSocket::bind(("0.0.0.0", port)) {
         Ok(s) => s,
         Err(e) => {
@@ -895,7 +901,12 @@ fn sniff_program_pids(port: u16, stop: &AtomicBool) -> (Option<u16>, Option<u16>
     let mut pmt_parsed = false;
     let mut buf = [0u8; 2048];
     while !stop.load(Ordering::SeqCst) {
-        if video.is_some() && (audio.is_some() || pmt_parsed) {
+        let have_needed_pids = if audio_only {
+            audio.is_some()
+        } else {
+            video.is_some() && (audio.is_some() || pmt_parsed)
+        };
+        if have_needed_pids {
             break;
         }
         // The phone may complete RTSP PLAY without sending any RTP until the
@@ -1060,6 +1071,32 @@ fn build_player_command(
     // tsdemux buffers 700 ms unless told otherwise.  Scale its latency with
     // the jitter buffer instead of adding a fixed 100 ms on top.
     let ts_latency = (tuning.latency_ms / 2).clamp(10, 200);
+
+    if tuning.audio_only {
+        // Audio-only mode deliberately skips video decoding, ximagesink, and
+        // the smart-window helper.  The phone still sends its normal MPEG-TS
+        // stream (with both PIDs); tsdemux simply drops the unlinked video pad.
+        let audio_chain = match audio_pid {
+            Some(a) => format!(
+                "tsdemux name=demux latency={ts_latency} \
+                 demux.audio_0_{a:04x} ! {enc_queue} ! aacparse ! avdec_aac ! audioconvert ! audioresample ! {raw_queue} ! autoaudiosink {sync}"
+            ),
+            None => format!(
+                "tsdemux latency={ts_latency} ! aacparse ! avdec_aac ! audioconvert ! audioresample ! {raw_queue} ! autoaudiosink {sync}"
+            ),
+        };
+        let pipeline = format!(
+            "udpsrc port={port} buffer-size=4194304 caps={caps} ! rtpjitterbuffer latency={} drop-on-latency=true ! rtpmp2tdepay ! {audio_chain}",
+            tuning.latency_ms
+        );
+        let mut cmd = Command::new("gst-launch-1.0");
+        cmd.arg("-q");
+        for arg in pipeline.split_whitespace() {
+            cmd.arg(arg);
+        }
+        return configure_player_env(cmd);
+    }
+
     let helper = player_helper_path();
     #[cfg(unix)]
     if helper.is_none() {
@@ -1243,27 +1280,43 @@ impl Player {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_thread = Arc::clone(&stop);
         let handle = thread::spawn(move || {
-            let (video_pid, audio_pid) = sniff_program_pids(port, &stop_thread);
+            let (video_pid, audio_pid) =
+                sniff_program_pids(port, &stop_thread, tuning.audio_only);
             if stop_thread.load(Ordering::SeqCst) {
                 return;
             }
-            let mut active_backend = resolve_backend(tuning.decoder);
+            let mut active_backend = if tuning.audio_only {
+                VideoBackend::Sw
+            } else {
+                resolve_backend(tuning.decoder)
+            };
             let mut hw_fallback_used = false;
-            match (video_pid, audio_pid) {
-                (Some(v), Some(a)) => {
-                    logln!(
-                        "[gst] stream PIDs: video=0x{v:x} audio=0x{a:x}; starting player ({})",
-                        active_backend.label()
-                    )
+            if tuning.audio_only {
+                match audio_pid {
+                    Some(a) => logln!(
+                        "[gst] audio-only stream PID: audio=0x{a:x}; starting audio-only player"
+                    ),
+                    None => logln!(
+                        "[gst] audio-only mode: no audio PID found in PAT/PMT; trying audio-only player"
+                    ),
                 }
-                (Some(v), None) => logln!(
-                    "[gst] stream PID: video=0x{v:x} (no audio PID found); starting video-only player ({})",
-                    active_backend.label()
-                ),
-                _ => logln!(
-                    "[gst] could not read PAT/PMT; starting video-only player ({})",
-                    active_backend.label()
-                ),
+            } else {
+                match (video_pid, audio_pid) {
+                    (Some(v), Some(a)) => {
+                        logln!(
+                            "[gst] stream PIDs: video=0x{v:x} audio=0x{a:x}; starting player ({})",
+                            active_backend.label()
+                        )
+                    }
+                    (Some(v), None) => logln!(
+                        "[gst] stream PID: video=0x{v:x} (no audio PID found); starting video-only player ({})",
+                        active_backend.label()
+                    ),
+                    _ => logln!(
+                        "[gst] could not read PAT/PMT; starting video-only player ({})",
+                        active_backend.label()
+                    ),
+                }
             }
             let mut quick_failures = 0u32;
             loop {
@@ -1310,6 +1363,8 @@ impl Player {
             };
             if crate::debug_enabled() {
                 logln!("[gst] spawned pid {pid}: {}", proc_info(pid));
+            } else if tuning.audio_only {
+                logln!("[gst] spawned pid {pid} (audio-only AAC)");
             } else {
                 logln!("[gst] spawned pid {pid} ({})", active_backend.label());
             }
@@ -1420,7 +1475,8 @@ impl Player {
                                 }
                             }
                         }
-                        if !idr_requested
+                        if !tuning.audio_only
+                            && !idr_requested
                             && (player_ready.load(Ordering::SeqCst)
                                 || spawned_at.elapsed() >= Duration::from_millis(350))
                         {
@@ -1525,6 +1581,64 @@ mod tests {
             parameter_value("wfd_client_rtp_ports", 7236, Quality::P720).unwrap(),
             "RTP/AVP/UDP;unicast 7236 0 mode=play"
         );
+    }
+
+    #[test]
+    fn audio_only_pipeline_skips_video_and_helper() {
+        let tuning = Tuning {
+            latency_ms: 50,
+            sync: false,
+            quality: Quality::P720,
+            decoder: Decoder::Auto,
+            audio_only: true,
+        };
+        let cmd = build_player_command(
+            7236,
+            Some(0x1011),
+            Some(0x1012),
+            tuning,
+            VideoBackend::Va,
+        );
+        assert_eq!(cmd.get_program().to_string_lossy(), "gst-launch-1.0");
+        let args = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(args.contains("demux.audio_0_1012"), "{args}");
+        assert!(args.contains("avdec_aac"), "{args}");
+        assert!(args.contains("autoaudiosink"), "{args}");
+        for forbidden in [
+            "h264parse",
+            "avdec_h264",
+            "vah264dec",
+            "ximagesink",
+            "autovideosink",
+            "smartcrop",
+        ] {
+            assert!(!args.contains(forbidden), "unexpected {forbidden}: {args}");
+        }
+    }
+
+    #[test]
+    fn audio_only_unknown_pid_uses_audio_pad() {
+        let tuning = Tuning {
+            latency_ms: 50,
+            sync: false,
+            quality: Quality::P720,
+            decoder: Decoder::Auto,
+            audio_only: true,
+        };
+        let cmd = build_player_command(7236, None, None, tuning, VideoBackend::Sw);
+        let args = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(args.contains("tsdemux latency=25 ! aacparse"), "{args}");
+        assert!(!args.contains("demux.audio"), "{args}");
+        assert!(!args.contains("h264parse"), "{args}");
+        assert!(!args.contains("avdec_h264"), "{args}");
     }
 
     #[test]

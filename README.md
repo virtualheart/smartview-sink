@@ -96,6 +96,24 @@ Closing the video playback window disconnects only the current cast session;
 the sink process stays running and advertises again for the next phone
 connection. Press `Ctrl+C` (or stop it from the GUI) to stop the sink itself.
 
+### Audio-only mode
+
+Use `--audio-only` to play only the AAC audio and skip video decoding and the
+video window:
+
+```bash
+sudo ./target/release/smartview-sink --role client --audio-only
+```
+
+The sink still advertises the normal Miracast video formats so phones list it,
+and the phone still sends its normal MPEG-TS stream; the video pad is discarded
+and neither `avdec_h264` nor the smart-window helper is started. No video window
+appears, so closing-window disconnect does not apply in this mode: stop casting
+on the phone to end the session, or press `Ctrl+C` (Stop in the GUI) to stop the
+sink. `--decoder` is ignored; keeping the default `--quality 720p` keeps the
+phone's video bitrate low. Audio-only mode works on Linux, on Windows, and via
+the **Audio only (no video window)** checkbox in the GUI.
+
 ## Screenshots
 
 ![SmartView Sink GUI advertising as a Wi-Fi Direct sink](screenshot/1.png)
@@ -161,7 +179,8 @@ Current Windows limitations: decoding uses the software `avdec_h264` path
 smart-crop/window-fit helper is not available, so playback uses
 `autovideosink` directly; `--debug` writes a detailed log but not a `.pcap` yet;
 closing the GStreamer video window is detected in Rust and disconnects only the
-current cast session.
+current cast session; `--audio-only` skips video decoding and the video window,
+so stop casting from the phone to end an audio-only session.
 
 ## git history
 

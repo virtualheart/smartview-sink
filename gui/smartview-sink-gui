@@ -69,6 +69,7 @@ DEFAULT_SETTINGS = {
     "decoder": "auto",
     "latency": 50,
     "sync": False,
+    "audio_only": False,
     "channel": CHANNEL_CHOICES[0],
     "debug": False,
 }
@@ -182,6 +183,7 @@ class SmartViewGui(tk.Tk):
             "decoder": decoder_value,
             "latency": self.latency_var.get(),
             "sync": self.sync_var.get(),
+            "audio_only": self.audio_only_var.get(),
             "channel": self.channel_var.get(),
             "debug": self.debug_var.get(),
             "geometry": self.geometry(),
@@ -215,6 +217,8 @@ class SmartViewGui(tk.Tk):
         self.latency_scale.set(latency)
         self.latency_label.config(text=f"{latency} ms")
         self.sync_var.set(bool(s.get("sync", DEFAULT_SETTINGS["sync"])))
+        self.audio_only_var.set(bool(s.get("audio_only", DEFAULT_SETTINGS["audio_only"])))
+        self._audio_only_sensitivity()
         channel = s.get("channel", DEFAULT_SETTINGS["channel"])
         self.channel_var.set(channel if channel in CHANNEL_CHOICES else DEFAULT_SETTINGS["channel"])
         self.debug_var.set(bool(s.get("debug", DEFAULT_SETTINGS["debug"])))
@@ -412,6 +416,13 @@ class SmartViewGui(tk.Tk):
         )
         self.sync_check.pack(anchor="w", pady=(0, 4))
 
+        self.audio_only_var = tk.BooleanVar()
+        self.audio_only_check = ttk.Checkbutton(
+            cfg, text="Audio only (no video window)", variable=self.audio_only_var,
+            command=self._audio_only_sensitivity,
+        )
+        self.audio_only_check.pack(anchor="w", pady=(0, 4))
+
         self.debug_var = tk.BooleanVar()
         self.debug_check = ttk.Checkbutton(
             cfg, text="Debug capture (.txt + .pcap)", variable=self.debug_var,
@@ -504,6 +515,13 @@ class SmartViewGui(tk.Tk):
         # Kept for clarity; the jitter-buffer slider should always stay usable.
         pass
 
+    def _audio_only_sensitivity(self):
+        if self.running:
+            return
+        self.decoder_box.configure(
+            state="disabled" if self.audio_only_var.get() else "readonly"
+        )
+
     # ---------- logging ----------
     def _classify_log(self, line):
         low = line.lower()
@@ -549,7 +567,8 @@ class SmartViewGui(tk.Tk):
         elif "PLAY accepted" in line:
             self._set_status("Streaming", GREEN, "#173326")
         elif "player started" in line or "starting player" in line:
-            self._set_status("Starting video…", ACCENT)
+            label = "Starting audio…" if self.audio_only_var.get() else "Starting video…"
+            self._set_status(label, ACCENT)
         elif "player exited unexpectedly" in line:
             self._set_status("Player error — restarting", RED)
         elif "GROUP REMOVED" in line or "trigger method: TEARDOWN" in line:
@@ -587,6 +606,8 @@ class SmartViewGui(tk.Tk):
         ]
         if self.sync_var.get():
             args.append("--sync")
+        if self.audio_only_var.get():
+            args.append("--audio-only")
         channel = self.channel_var.get()
         if channel.isdigit():
             args.extend(["--channel", channel])
@@ -626,12 +647,24 @@ class SmartViewGui(tk.Tk):
     def _set_running_ui(self, running):
         self.running = running
         state = "normal" if not running else "disabled"
-        for w in (self.name_entry, self.role_box, self.quality_box, self.channel_box,
-                  self.decoder_box, self.latency_scale, self.debug_check):
+        for w in (self.name_entry, self.latency_scale, self.sync_check,
+                  self.audio_only_check, self.debug_check):
             try:
                 w.configure(state=state)
             except Exception:
                 pass
+        combo_state = "disabled" if running else "readonly"
+        for w in (self.role_box, self.quality_box, self.channel_box):
+            try:
+                w.configure(state=combo_state)
+            except Exception:
+                pass
+        try:
+            self.decoder_box.configure(
+                state="disabled" if running or self.audio_only_var.get() else "readonly"
+            )
+        except Exception:
+            pass
         self.start_btn.configure(state="disabled" if running else "normal")
         self.stop_btn.configure(state="normal" if running else "disabled")
 
